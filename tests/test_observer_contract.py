@@ -28,9 +28,11 @@ class ObserverContract(unittest.TestCase):
         start = src.split("bool TGLDmic::start(IOService *provider) {", 1)[1]
         observer = start.split("    readDsp = ", 1)[0]
         self.assertIn("if (platformFamily == kPlatformAlderLake)", observer)
-        self.assertIn('setProperty("EnhancedObserverOnly", true)', observer)
-        self.assertIn('setProperty("FirmwareBootAllowed", false)', observer)
+        self.assertIn('setProperty("EnhancedObserverOnly", !adlBootOnly)', observer)
+        self.assertIn('setProperty("FirmwareBootAllowed", adlBootOnly)', observer)
+        self.assertIn("if (!adlBootOnly)", observer)
         self.assertIn("return true;", observer)
+        self.assertIn('setProperty("ADLCaptureAllowed", false)', observer)
         for forbidden in ("mapDeviceMemory", "configWrite", "bootDsp(", "joinPowerParent(", "registerService("):
             self.assertNotIn(forbidden, observer)
 
@@ -39,6 +41,7 @@ class ObserverContract(unittest.TestCase):
         boot = src.split("bool TGLDmic::bootDsp() {", 1)[1]
         guard = boot.split("bootState = 0;", 1)[0]
         self.assertIn("platformFamily == kPlatformAlderLake", guard)
+        self.assertIn("(adl && !adlBootOnly)", guard)
         self.assertIn("platformFamily == kPlatformUnknown", guard)
         self.assertIn("return false;", guard)
 
