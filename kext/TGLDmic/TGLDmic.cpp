@@ -376,8 +376,8 @@ void TGLDmic::publish() {
     setProperty("PlatformFamily", platformName());
     setProperty("PciVendorDeviceId", pciId, 32);
     if (logRing) { if (auto copy = OSArray::withArray(logRing)) { setProperty("Log", copy); copy->release(); } }
-    if (ready && ppOffset && hda) setProperty("PPCTL", r32(ppOffset + HDA::PP_PPCTL), 32);
-    if (ready && dsp) setProperty("ADSPCS", d32(DSP::ADSPCS), 32);
+    if (ready && ppOffset && hda && memoryDecoded() && inD0()) setProperty("PPCTL", r32(ppOffset + HDA::PP_PPCTL), 32);
+    if (ready && dsp && memoryDecoded() && inD0()) setProperty("ADSPCS", d32(DSP::ADSPCS), 32);
     if (!ready) return;
     // Suggested spare descriptors for the DSP path: highest input and highest output not used by AppleHDA.
     int spareIn = -1, spareOut = -1;
@@ -425,6 +425,7 @@ void TGLDmic::timerFired(OSObject *owner, IOTimerEventSource *sender) {
 IOReturn TGLDmic::gatedShutdown(OSObject *o, void *, void *, void *, void *) {
     auto self = OSDynamicCast(TGLDmic, o);
     if (!self) return kIOReturnBadArgument;
+    if (self->loaderQuarantined) return kIOReturnNotReady; // do not free/modify suspect DMA during teardown
     if (self->streaming || self->setupDone) self->pipelineStop();
     self->startCount = 0;
     if (self->bootState == 1 && self->keepRunning) self->corePowerDown();
