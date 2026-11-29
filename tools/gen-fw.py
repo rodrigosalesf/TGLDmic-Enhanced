@@ -46,7 +46,7 @@ def main():
                 raise ValueError("invalid ADL manifest")
             write_array(f, "kSofAdlRi", data, args.adl)
         else:
-            f.write("const unsigned char kSofAdlRi[] = {0};\nconst unsigned int kSofAdlRiSize = 0;\n".replace("\n", "\\n") if False else "const unsigned char kSofAdlRi[] = {0};\nconst unsigned int kSofAdlRiSize = 0;\n")
+            f.write("const unsigned char kSofAdlRi[] = {0};\nconst unsigned int kSofAdlRiSize = 0;\n")
 
 if __name__ == "__main__":
     main()
