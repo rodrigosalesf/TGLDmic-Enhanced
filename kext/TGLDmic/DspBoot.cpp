@@ -183,16 +183,17 @@ bool TGLDmic::prepareLoaderStream(uint32_t idx, uint32_t tag, size_t fwBytes) {
     return true;
 }
 
-void TGLDmic::releaseLoaderStream(uint32_t idx) {
+bool TGLDmic::releaseLoaderStream(uint32_t idx) {
     uint32_t sd = sdOffset(idx);
+    if (!streamStopReset(sd)) return false;
     if (spbOffset) {
         w32(spbOffset + SPB_SPIB_BASE + SPB_SPIB_STRIDE * idx, 0);
         w32(spbOffset + SPB_SPBFCCTL, r32(spbOffset + SPB_SPBFCCTL) & ~(1u << idx));
     }
-    streamStopReset(sd);
     w32(sd + HDA::SD_BDPL, 0); w32(sd + HDA::SD_BDPU, 0);
     w32(sd, r32(sd) & ~SD_TAG_MASK);
     w32(ppOffset + HDA::PP_PPCTL, r32(ppOffset + HDA::PP_PPCTL) & ~(1u << idx));
+    return true;
 }
 
 uint32_t TGLDmic::targetCoreMask() const {
@@ -346,6 +347,9 @@ bool TGLDmic::bootDsp() {
     // DMA needs PCI bus mastering; AppleHDA may only enable it while it plays.
     uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
     bool forcedBme = false;
+    if (adl && (!(cmd & kIOPCICommandBusMaster) || (r8(VS_D0I3C) & D0I3C_I3))) {
+        clBuf.release(); bdlBuf.release(); fail("controller power changed", cmd); return false;
+    }
     if (!(cmd & kIOPCICommandBusMaster)) {
         pci->setBusMasterEnable(true); forcedBme = true;
         LOG("boot: bus master was OFF (CMD 0x%04x) - enabled for the boot", cmd);
@@ -428,7 +432,11 @@ bool TGLDmic::bootDsp() {
         fail("loader RUN stuck; reboot required, DMA retained", idx);
         return false;
     }
-    releaseLoaderStream(idx);
+    if (!releaseLoaderStream(idx)) {
+        loaderQuarantined = true;
+        fail("loader reset failed; reboot required, DMA retained", idx);
+        return false;
+    }
     clBuf.release(); bdlBuf.release();
     if (ok) {
         snprintf(bootResult, sizeof(bootResult), "OK FW_READY");
