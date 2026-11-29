@@ -3,6 +3,17 @@
 #include <cassert>
 using namespace Enhanced;
 int main() {
+    assert(adlBootCandidate(0x51c88086, 0x16161025, 525056, true));
+    assert(!adlBootCandidate(0x51c88086, 0x16161025, 525056, false));
+    assert(!adlBootCandidate(0x51c88086, 0x16271025, 525056, true));
+    assert(!adlBootCandidate(0x51c88086, 0x16161025, 0, true));
+    assert(!adlBootCandidate(0x43c88086, 0x16161025, 525056, true));
+    assert(idleStream(0, 0, 0, 7));
+    assert(!idleStream(2, 0, 0, 7));
+    assert(!idleStream(1u << 20, 0, 0, 7));
+    assert(!idleStream(0, 1u << 7, 0, 7));
+    assert(!idleStream(0, 0, 1u << 7, 7));
+    assert(!idleStream(UINT32_MAX, 0, 0, 7));
     assert(range32(0x1000, 4096));
     assert(!range32(0, 4096));
     assert(!range32(0xfffff000ULL, 8192));
