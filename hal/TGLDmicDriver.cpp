@@ -18,6 +18,7 @@
 #include <string.h>
 #include <os/log.h>
 #include "../kext/TGLDmic/TGLDmicShared.h"
+#include "EnhancedAudio.hpp"
 
 #define kPlugIn_BundleID   "com.labrouss.TGLDmic.driver"
 #define kDevice_Name       "Internal Microphone (TGLDmic)"
@@ -35,8 +36,8 @@ enum {
 static const AudioObjectPropertyElement kElementMain = 0;   // kAudioObjectPropertyElementMain (macOS 12 SDK name)
 static const Float64 kSampleRate = 48000.0;
 static const UInt32 kChannels = 2;                       // exposed to Core Audio
-static const UInt32 kRingFrames = 0x10000 / 16;          // 4096 frames in the kernel ring
-static const UInt32 kZeroTimeStampPeriod = kRingFrames;
+static const UInt32 kZeroTimeStampPeriod = 4096;
+static UInt32 gRingFrames = 4096, gSourceChannels = 4, gFrameBytes = 16;
 static const UInt32 kSafetyOffset = 256;
 static const UInt32 kLatency = 48;                       // ~1 ms DSP period
 static const Float32 kVolumeMinDB = 0.0f, kVolumeMaxDB = 36.0f, kVolumeDefaultDB = 24.0f;
@@ -138,16 +139,19 @@ static bool openKernel() {
     if (kr != KERN_SUCCESS) { LOG("TGLDmic: IOServiceOpen failed 0x%x", kr); gConn = IO_OBJECT_NULL; return false; }
     uint64_t info[6] = {}; uint32_t n = 6;
     kr = IOConnectCallScalarMethod(gConn, kTGLDmicMethodGetInfo, nullptr, 0, info, &n);
-    if (kr != KERN_SUCCESS || info[0] != kTGLDmicInterfaceVersion || info[4] != kRingFrames * 16) {
+    if (kr != KERN_SUCCESS || n != 6 || info[0] != kTGLDmicInterfaceVersion || !(info[1] & 4u) ||
+        info[2] != 48000 || !EnhancedAudio::validGeometry(info[3], info[4], info[5])) {
         LOG("TGLDmic: interface mismatch kr=0x%x ver=%llu ring=%llu", kr, info[0], info[4]);
         IOServiceClose(gConn); gConn = IO_OBJECT_NULL; return false;
     }
     mach_vm_address_t addr = 0; mach_vm_size_t size = 0;
     kr = IOConnectMapMemory64(gConn, kTGLDmicRingMemoryType, mach_task_self(), &addr, &size, kIOMapAnywhere);
-    if (kr != KERN_SUCCESS || size < kRingFrames * 16) {
+    if (kr != KERN_SUCCESS || size < info[4]) {
         LOG("TGLDmic: map ring failed 0x%x size %llu", kr, size);
         IOServiceClose(gConn); gConn = IO_OBJECT_NULL; return false;
     }
+    gSourceChannels = (UInt32)info[3]; gFrameBytes = (UInt32)info[5];
+    gRingFrames = (UInt32)(info[4] / info[5]);
     gRing = reinterpret_cast<const int32_t *>(addr); gRingSize = size;
     LOG("TGLDmic: connected, state 0x%llx, ring %llu bytes", info[1], size);
     return true;
@@ -166,7 +170,8 @@ __attribute__((unused)) static void closeKernel() {
 static bool updatePosition() {
     uint64_t out[3] = {}; uint32_t n = 3;
     if (IOConnectCallScalarMethod(gConn, kTGLDmicMethodGetPosition, nullptr, 0, out, &n) != KERN_SUCCESS) return false;
-    UInt32 pos = (UInt32)(out[0] / 16) % kRingFrames;
+    if (n != 3 || out[0] >= (uint64_t)gRingFrames * gFrameBytes || out[1] == 0) return false;
+    UInt32 pos = (UInt32)(out[0] / gFrameBytes);
     UInt64 host = out[1];
     if (out[2] != gGeneration || gLastHost == 0) {
         gGeneration = out[2]; gTotalFrames = pos; gLastPosFrames = pos; gLastHost = host;
@@ -175,11 +180,12 @@ static bool updatePosition() {
         fitAdd(host, (Float64)gTotalFrames + 24.0);
         return true;
     }
-    UInt64 delta = (pos + kRingFrames - gLastPosFrames) % kRingFrames;
+    if (host < gLastHost) { gLastHost = 0; fitReset(); return false; }
+    UInt64 delta = (pos + gRingFrames - gLastPosFrames) % gRingFrames;
     Float64 expected = (Float64)(host - gLastHost) / gTicksPerFrame;
-    if (expected > kRingFrames * 0.75) {
-        Float64 wraps = floor((expected - (Float64)delta) / kRingFrames + 0.5);
-        if (wraps > 0) delta += (UInt64)wraps * kRingFrames;
+    if (expected > gRingFrames * 0.75) {
+        Float64 wraps = floor((expected - (Float64)delta) / gRingFrames + 0.5);
+        if (wraps > 0) delta += (UInt64)wraps * gRingFrames;
     }
     gTotalFrames += delta; gLastPosFrames = pos; gLastHost = host;
     fitAdd(host, (Float64)gTotalFrames + 24.0);       // DPIB is a lower bound: true position ~half a chunk ahead
@@ -627,7 +633,10 @@ static OSStatus StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDev
             if (kr != KERN_SUCCESS) { LOG("TGLDmic: kernel start failed 0x%x", kr); r = kAudioHardwareNotRunningError; }
             else {
                 gLastHost = 0; gGeneration = 0;
-                if (!updatePosition()) { LOG("TGLDmic: no DMA position"); r = kAudioHardwareNotRunningError; }
+                if (!updatePosition()) {
+                    IOConnectCallScalarMethod(gConn, kTGLDmicMethodStop, nullptr, 0, nullptr, nullptr);
+                    LOG("TGLDmic: no DMA position"); r = kAudioHardwareNotRunningError;
+                }
             }
         }
     }
@@ -693,22 +702,14 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef inDriver, AudioObjectID
     if (!ring || !cycle) { memset(out, 0, frames * kChannels * sizeof(Float32)); return kAudioHardwareNoError; }
     Float64 st = cycle->mInputTime.mSampleTime;
     UInt64 t = st > 0 ? (UInt64)st : 0;
-    const Float32 g = gGain.load() / 2147483648.0f;
+    if (frames > gRingFrames || gRingSize < (uint64_t)gRingFrames * gFrameBytes) {
+        memset(out, 0, (size_t)frames * kChannels * sizeof(Float32));
+        return kAudioHardwareNoError;
+    }
+    const Float32 g = gGain.load();
     for (UInt32 i = 0; i < frames; i++) {
-        const int32_t *f = ring + ((t + i) % kRingFrames) * 4;
-        Float32 l = 0.f, r = 0.f;
-        if (gChannelMode == 1) {
-            l = (Float32)f[2] * g;
-            r = (Float32)f[3] * g;
-        } else if (gChannelMode == 2) {
-            l = ((Float32)f[0] + (Float32)f[2]) * 0.5f * g;
-            r = ((Float32)f[1] + (Float32)f[3]) * 0.5f * g;
-        } else {
-            l = (Float32)f[0] * g;
-            r = (Float32)f[1] * g;
-        }
-        out[2 * i]     = l > 1.f ? 1.f : l < -1.f ? -1.f : l;
-        out[2 * i + 1] = r > 1.f ? 1.f : r < -1.f ? -1.f : r;
+        const int32_t *f = ring + ((t + i) % gRingFrames) * gSourceChannels;
+        EnhancedAudio::stereo(f, gSourceChannels, gChannelMode, g, out + 2 * i);
     }
     return kAudioHardwareNoError;
 }
