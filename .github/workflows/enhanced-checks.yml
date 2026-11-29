@@ -16,3 +16,24 @@ jobs:
         run: bash -n tools/collect-enhanced-hardware.sh
       - name: Source contract checks
         run: python3 -m unittest discover -s tests -v
+      - name: Compile and run host checks
+        run: c++ -std=c++17 -Wall -Wextra -Werror -Ikext/TGLDmic tests/host_checks.cpp -o /tmp/host_checks && /tmp/host_checks
+      - name: Verify official ADL firmware candidate
+        run: python3 tools/verify-adl-firmware.py /tmp/sof-adl.ri --fetch
+      - name: Generate and compile firmware source
+        run: |
+          python3 tools/gen-fw.py --adl /tmp/sof-adl.ri -o /tmp/adl.c
+          cc -Wall -Wextra -Werror -c /tmp/adl.c -o /tmp/adl.o
+  intel-build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: MacKernelSDK
+        run: git clone --depth 1 https://github.com/acidanthera/MacKernelSDK
+      - name: Build observer-only kext with pinned firmware
+        run: |
+          python3 tools/verify-adl-firmware.py "$RUNNER_TEMP/sof-adl.ri" --fetch
+          make -C kext SDK="$GITHUB_WORKSPACE/MacKernelSDK" FW_ADL="$RUNNER_TEMP/sof-adl.ri"
+          make -C hal
+          plutil -lint kext/build/TGLDmic.kext/Contents/Info.plist hal/build/TGLDmic.driver/Contents/Info.plist
+          nm kext/build/TGLDmic.kext/Contents/MacOS/TGLDmic | grep kSofAdlRiSize
