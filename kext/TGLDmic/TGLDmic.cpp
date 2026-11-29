@@ -83,6 +83,7 @@ const char *TGLDmic::platformName() const {
     switch (platformFamily) {
         case kPlatformCometLake: return "Comet Lake / Cannon Lake (cAVS 1.8)";
         case kPlatformTigerLake: return "Tiger Lake (cAVS 2.5)";
+        case kPlatformAlderLake: return "Alder Lake (cAVS 2.5 candidate, PCI-only)";
         default: return "Unknown";
     }
 }
@@ -99,6 +100,14 @@ IOService *TGLDmic::probe(IOService *provider, SInt32 *score) {
     if (vendor != 0x8086) {
         IOLog("TGLDmic: probe: unexpected PCI vendor %04x (id %08x), not attaching\n", vendor, pciId);
         return nullptr;
+    }
+
+    // Physical PCI configuration wins over spoofed registry properties and boot overrides.
+    // Do not let ADL fall through to the existing TGL/CML firmware paths.
+    if (device == 0x51C8) {
+        platformFamily = kPlatformAlderLake;
+        IOLog("TGLDmic: Alder Lake candidate 8086:51c8; PCI-only observer\\n");
+        return super::probe(provider, score);
     }
 
     platformFamily = kPlatformUnknown;
@@ -208,6 +217,17 @@ bool TGLDmic::start(IOService *provider) {
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
     pci->retain();
+    if (platformFamily == kPlatformAlderLake) {
+        // No BAR mappings, MMIO, timers, power holds or user-client capture.
+        setProperty("PlatformFamily", platformName());
+        setProperty("PciVendorDeviceId", pciId, 32);
+        setProperty("PciSubsystemVendorDeviceId", pci->configRead32(0x2C), 32);
+        setProperty("TGLDmicPhase", 1ULL, 32);
+        setProperty("EnhancedObserverOnly", true);
+        setProperty("FirmwareBootAllowed", false);
+        LOG("Alder Lake: PCI-only observer; firmware and capture disabled");
+        return true;
+    }
     readDsp = bootArg("-tgldmicdsp");
     captureRequested = bootArg("-tgldmiccap");
     serviceMode = bootArg("-tgldmic") && !captureRequested;
@@ -396,6 +416,10 @@ IOReturn TGLDmic::gatedShutdown(OSObject *o, void *, void *, void *, void *) {
 }
 
 void TGLDmic::stop(IOService *provider) {
+    if (platformFamily == kPlatformAlderLake) {
+        super::stop(provider);
+        return;
+    }
     if (gate) gate->runAction(gatedShutdown); else gatedShutdown(this, nullptr, nullptr, nullptr, nullptr);
     if (pmJoined) { PMstop(); pmJoined = false; }
     OSSafeReleaseNULL(pmParent);
