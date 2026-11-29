@@ -4,6 +4,7 @@
 #include "TGLDmic.hpp"
 #include "Regs.hpp"
 #include "IpcReplay.hpp"
+#include "EnhancedChecks.hpp"
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 
@@ -29,7 +30,7 @@ void TGLDmic::capFail(const char *what, uint32_t value) {
 
 void TGLDmic::ackDspNotification() {
     uint32_t tdr = d32(DSP::HIPCTDR);
-    if (!(tdr & DSP::IPC_BUSY)) return;
+    if (tdr == 0xFFFFFFFF || !(tdr & DSP::IPC_BUSY)) return;
     LOG("cap: DSP notification 0x%08x (mbox hdr size %u cmd 0x%08x)", tdr & 0x7FFFFFFF,
         d32(DSP::MBOX_UP), d32(DSP::MBOX_UP + 4));
     dw32(DSP::HIPCTDR, tdr | DSP::IPC_BUSY);                  // W1C
@@ -39,12 +40,18 @@ void TGLDmic::ackDspNotification() {
 // IPC3 on cAVS 2.5: message in host_box (0xA0000), HIPCIDR = BUSY; DSP sets HIPCIDA.DONE and
 // writes the reply {size, cmd, error, ...} back into host_box.
 bool TGLDmic::ipcSend(const uint32_t *msg, uint32_t words, uint32_t *reply, uint32_t replyWords) {
+    if (!msg || words < 2 || !Enhanced::ipcRequest(words, msg[0]) ||
+        replyWords > 64 || (replyWords && !reply) || !dsp || !bar4 ||
+        bar4->getLength() < DSP::MBOX_DOWN + 256u) {
+        LOG("cap: invalid IPC request or mailbox"); return false;
+    }
     if (d32(DSP::HIPCIDR) & DSP::IPC_BUSY) { LOG("cap: IPC channel busy before send"); return false; }
     for (uint32_t i = 0; i < words; i++) dw32(DSP::MBOX_DOWN + 4 * i, msg[i]);
     dw32(DSP::HIPCIDR, DSP::IPC_BUSY);
     uint32_t a = 0;
     for (uint32_t t = 0; t < 500000; t += 10) {
         a = d32(DSP::HIPCIDA);
+        if (a == 0xFFFFFFFF) return false;
         if (a & DSP::IPC_DONE) break;
         ackDspNotification();
         IODelay(10);
@@ -52,8 +59,12 @@ bool TGLDmic::ipcSend(const uint32_t *msg, uint32_t words, uint32_t *reply, uint
     if (!(a & DSP::IPC_DONE)) { LOG("cap: IPC 0x%08x timeout, HIPCIDR 0x%08x", msg[1], d32(DSP::HIPCIDR)); return false; }
     uint32_t rsize = d32(DSP::MBOX_DOWN), rcmd = d32(DSP::MBOX_DOWN + 4);
     int32_t err = (int32_t)d32(DSP::MBOX_DOWN + 8);
-    for (uint32_t i = 0; reply && i < replyWords; i++) reply[i] = d32(DSP::MBOX_DOWN + 4 * i);
+    const bool valid = Enhanced::ipcReply(rsize, bar4->getLength() - DSP::MBOX_DOWN) &&
+                       rsize <= 256;
+    for (uint32_t i = 0; reply && i < replyWords; i++)
+        reply[i] = valid && i < rsize / 4 ? d32(DSP::MBOX_DOWN + 4 * i) : 0;
     dw32(DSP::HIPCIDA, a | DSP::IPC_DONE);                    // W1C
+    if (!valid) { LOG("cap: malformed IPC reply size %u", rsize); return false; }
     if (err < 0) { LOG("cap: IPC 0x%08x -> error %d (reply size %u cmd 0x%08x)", msg[1], err, rsize, rcmd); return false; }
     return true;
 }
@@ -62,7 +73,7 @@ bool TGLDmic::replay(const IpcMsg *list, uint32_t count, const char *phase) {
     for (uint32_t i = 0; i < count; i++) {
         const IpcMsg &m = list[i];
         uint32_t buf[64];
-        if (m.words > COUNT(buf)) { capFail("IPC message too large", m.words); return false; }
+        if (!m.data || m.words < 2 || m.words > COUNT(buf) || !Enhanced::ipcRequest(m.words, m.data[0]) || m.data[1] != m.cmd || (m.patch == kPatchPcmParams && m.words <= kPcmParamPeriod)) { capFail("IPC message too large", m.words); return false; }
         memcpy(buf, m.data, m.words * 4);
         uint32_t reply[5] {};
         if (m.patch == kPatchPcmParams) {
@@ -83,6 +94,14 @@ bool TGLDmic::replay(const IpcMsg *list, uint32_t count, const char *phase) {
 }
 
 bool TGLDmic::prepareCaptureStream(uint32_t idx, uint32_t tag) {
+    if (!Enhanced::validStream(idx, numIn, tag) ||
+        !ringBuf.virt || !ptBuf.virt || !capBdl.virt ||
+        !Enhanced::validPageRange(ringBuf.iova, RING_BYTES) ||
+        !Enhanced::validPageRange(ptBuf.iova, 4096) ||
+        !Enhanced::validPageRange(capBdl.iova, 4096) ||
+        ringBuf.size < RING_BYTES || ptBuf.size < 4096 || capBdl.size < 4096) {
+        capFail("invalid DMA range or stream", idx); return false;
+    }
     uint32_t sd = sdOffset(idx);
     // page table for the DSP host component: 20-bit PFNs packed 2.5 bytes each (snd_sof_create_page_table)
     uint8_t *pt = ptBuf.virt;
