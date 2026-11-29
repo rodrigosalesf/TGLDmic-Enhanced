@@ -39,5 +39,5 @@ E8: reproducible installer, uninstall and stable release after physical validati
 E9: expand to other Intel platforms only with verified hardware.
 
 ## Current status
-Discovery only. No new kernel behavior, firmware, build success or hardware compatibility claimed.
+ADL-P candidate 8086:51c8 now matches and is isolated in a PCI-only observer (no BAR mapping, DMA, IPC, timers or firmware boot). Existing boot overrides cannot select legacy firmware for this physical ID. Check IORegistry properties EnhancedObserverOnly, FirmwareBootAllowed and PciSubsystemVendorDeviceId. No hardware compatibility or firmware boot success claimed. Source contract tests and CI workflow added; execution results must be checked. Use a spare EFI, not the production EFI, even for observer tests.
 References: https://github.com/torvalds/linux/blob/master/sound/soc/sof/intel/pci-tgl.c ; https://github.com/thesofproject/sof-bin ; https://github.com/itsyvintsyspider/OhMyDSP .
