@@ -4,6 +4,8 @@
 #include <IOKit/IOLib.h>
 #include <libkern/version.h>
 
+extern "C" const unsigned int kSofAdlRiSize;
+
 #define super IOService
 OSDefineMetaClassAndStructors(TGLDmic, IOService)
 
@@ -225,6 +227,8 @@ bool TGLDmic::start(IOService *provider) {
         setProperty("TGLDmicPhase", 1ULL, 32);
         setProperty("EnhancedObserverOnly", true);
         setProperty("FirmwareBootAllowed", false);
+        setProperty("FirmwareCandidate", "sof-adl.ri");
+        setProperty("FirmwareCandidateBytes", kSofAdlRiSize, 32);
         LOG("Alder Lake: PCI-only observer; firmware and capture disabled");
         return true;
     }
