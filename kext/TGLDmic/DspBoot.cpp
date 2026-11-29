@@ -6,12 +6,15 @@
 //   * a spare output stream (highest index) is used for the code loader instead of output 0.
 #include "TGLDmic.hpp"
 #include "Regs.hpp"
+#include "EnhancedChecks.hpp"
 #include <IOKit/IOLib.h>
 
 extern "C" const unsigned char kSofTglRi[];
 extern "C" const unsigned int kSofTglRiSize;
 extern "C" const unsigned char kSofCmlRi[];
 extern "C" const unsigned int kSofCmlRiSize;
+extern "C" const unsigned char kSofAdlRi[];
+extern "C" const unsigned int kSofAdlRiSize;
 
 #define LOG(fmt, ...) logLine(fmt, ##__VA_ARGS__)
 
@@ -193,6 +196,7 @@ void TGLDmic::releaseLoaderStream(uint32_t idx) {
 }
 
 uint32_t TGLDmic::targetCoreMask() const {
+    if (platformFamily == kPlatformAlderLake) return CORE0;
     int maskArg = -1;
     if (PE_parse_boot_argn("tgldmiccoremask", &maskArg, sizeof(maskArg)) && maskArg >= 1)
         return (uint32_t)maskArg;
@@ -249,23 +253,26 @@ void TGLDmic::corePowerDown() {
 }
 
 bool TGLDmic::bootDsp() {
-    // ADL firmware and topology have not been validated; never use legacy fallback.
-    if (platformFamily == kPlatformAlderLake || platformFamily == kPlatformUnknown) {
+    const bool adl = platformFamily == kPlatformAlderLake;
+    // Only an explicitly authorized, exact PCI candidate may attempt the ADL ROM test.
+    if (loaderQuarantined || (adl && !adlBootOnly) || platformFamily == kPlatformUnknown) {
         fail("unsupported firmware platform", 0);
         return false;
     }
     bootState = 0;
     LOG("boot: === phase 2 DSP boot attempt (%s) ===", platformName());
     if (!ready || !memoryDecoded() || !inD0()) { fail("controller not ready", 0); return false; }
-    if (!ppOffset) { fail("no PP capability", 0); return false; }
+    if (!ppOffset || !numOut || numIn + numOut > 30) { fail("invalid PP or stream count", numOut); return false; }
     if (!dsp) {
         bar4 = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress4);
         if (!bar4) { fail("map BAR4", 0); return false; }
         dsp = reinterpret_cast<volatile uint8_t *>(bar4->getVirtualAddress());
     }
+    if (!bar4 || bar4->getLength() < DSP::MBOX_DOWN + 256u) { fail("BAR4 too small", 0); return false; }
     uint32_t adspcs = d32(DSP::ADSPCS);
     LOG("boot: ADSPCS 0x%08x PPCTL 0x%08x before boot", adspcs, r32(ppOffset + HDA::PP_PPCTL));
     if (adspcs == 0xFFFFFFFF) { fail("ADSPCS unreadable", adspcs); return false; }
+    if (adl && (adspcs & (CPA(0xF) | SPA(0xF)))) { fail("DSP already owned or powered", adspcs); return false; }
     if (adspcs & CPA(CORE0)) { LOG("boot: core0 already powered - resetting first"); corePowerDown(); }
 
     // Select firmware according to detected platform family or user boot-arg override
@@ -274,7 +281,9 @@ bool TGLDmic::bootDsp() {
     const char *fwName = nullptr;
 
     char fwArg[16] = {};
-    if (PE_parse_boot_argn("tgldmicfw", fwArg, sizeof(fwArg))) {
+    if (adl) {
+        fwData = kSofAdlRi; fwTotalSize = kSofAdlRiSize; fwName = "sof-adl.ri (pinned Intel SOF 2.2)";
+    } else if (PE_parse_boot_argn("tgldmicfw", fwArg, sizeof(fwArg))) {
         if (strcmp(fwArg, "cml") == 0 || strcmp(fwArg, "cnl") == 0) {
             fwData = kSofCmlRi; fwTotalSize = kSofCmlRiSize; fwName = "sof-cml.ri (manual)";
         } else if (strcmp(fwArg, "tgl") == 0) {
@@ -291,19 +300,36 @@ bool TGLDmic::bootDsp() {
     }
 
     // Firmware: skip the SOF extended manifest ("XMan" header, full_size at +4)
+    if (!fwData || fwTotalSize < 8 || (adl && fwTotalSize != 525056u)) { fail("missing firmware", fwTotalSize); return false; }
     const uint32_t *w = reinterpret_cast<const uint32_t *>(fwData);
     size_t skip = (w[0] == XMAN_MAGIC) ? w[1] : 0;
-    if (skip >= fwTotalSize) { fail("bad firmware manifest", (uint32_t)skip); return false; }
+    if (skip >= fwTotalSize || (adl && (skip != 768 || w[0] != XMAN_MAGIC))) { fail("bad firmware manifest", (uint32_t)skip); return false; }
     size_t fwBytes = fwTotalSize - skip;
     LOG("boot: %s, %u bytes total, payload %zu bytes after %zu-byte ext manifest", fwName, fwTotalSize, fwBytes, skip);
 
     // Spare output stream: highest output descriptor (AppleHDA starts from output 0)
     uint32_t outIdx = numOut - 1, idx = numIn + outIdx, tag = outIdx + 1;
+    if (adl) {
+        // No ownership API for shared HDA: reject descriptors with a tag, RUN, reset, PROCEN or prior RUN.
+        bool found = false;
+        for (uint32_t n = numOut; n > 0; --n) {
+            const uint32_t candidate = numIn + n - 1;
+            if (Enhanced::idleStream(r32(sdOffset(candidate)), r32(ppOffset + HDA::PP_PPCTL), everRunning, candidate)) {
+                idx = candidate; tag = n; found = true; break;
+            }
+        }
+        if (!found || !spbOffset || spbOffset + SPB_SPIB_BASE + SPB_SPIB_STRIDE * idx + 8 > bar0->getLength()) {
+            fail("no idle loader or SPIB", idx); return false;
+        }
+        if (!(pci->configRead16(kIOPCIConfigCommand) & kIOPCICommandBusMaster) || (r8(VS_D0I3C) & D0I3C_I3)) {
+            fail("HDA bus mastering off or in D0i3", idx); return false;
+        }
+    }
     if ((r32(sdOffset(idx)) & HDA::SD_CTL_RUN) && !(r32(ppOffset + HDA::PP_PPCTL) & (1u << idx))) {
         fail("spare output stream in use by the HDA driver", idx); return false;
     }
 
-    if (!clBuf.alloc(pci, fwBytes) || !bdlBuf.alloc(pci, 4096)) { fail("DMA alloc (<4GB contiguous)", 0); return false; }
+    if (!clBuf.alloc(pci, fwBytes) || !bdlBuf.alloc(pci, 4096)) { clBuf.release(); bdlBuf.release(); fail("DMA alloc (<4GB contiguous)", 0); return false; }
     memcpy(clBuf.virt, fwData + skip, fwBytes);
     {
         IOMapper *m = IOMapper::copyMapperForDevice(pci);
@@ -314,6 +340,9 @@ bool TGLDmic::bootDsp() {
         OSSafeReleaseNULL(m);
     }
 
+    if (adl && (!memoryDecoded() || !inD0() || !Enhanced::idleStream(r32(sdOffset(idx)), r32(ppOffset + HDA::PP_PPCTL), everRunning, idx))) {
+        clBuf.release(); bdlBuf.release(); fail("loader no longer idle", idx); return false;
+    }
     // DMA needs PCI bus mastering; AppleHDA may only enable it while it plays.
     uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
     bool forcedBme = false;
@@ -326,7 +355,7 @@ bool TGLDmic::bootDsp() {
         w8(VS_D0I3C, d0i3 & ~D0I3C_I3);
         LOG("boot: controller was in D0i3 (D0I3C 0x%02x) - cleared", d0i3);
     }
-    if (!regSnapTaken) { snapshotRegs(); regSnapTaken = true; }   // state left by the HDA driver, for OS diffs
+    if (!adl && !regSnapTaken) { snapshotRegs(); regSnapTaken = true; }   // state left by the HDA driver, for OS diffs
     setNoSnoop(true);
     gating(false);
     bool ok = false;
@@ -389,10 +418,16 @@ bool TGLDmic::bootDsp() {
         LOG("boot: DSP message 0x%08x, mailbox hdr size %u cmd 0x%08x", msg, hdr0, hdr1);
         dw32(DSP::HIPCTDR, d32(DSP::HIPCTDR) | DSP::IPC_BUSY);              // W1C: accept
         dw32(DSP::HIPCTDA, d32(DSP::HIPCTDA) | DSP::IPC_DONE);              // done
-        if (msg != DSP::FW_READY) { fail("unexpected first DSP message", msg); break; }
+        if (msg != DSP::FW_READY || (adl && (hdr0 < 8 || hdr0 > 4096 || hdr1 != DSP::FW_READY))) { fail("unexpected first DSP message", msg); break; }
         ok = true;
     } while (false);
 
+    // Do not unmap buffers while the device may still DMA into them.
+    if (adl && !pollHda(sdOffset(idx), HDA::SD_CTL_RUN, 0, 20000)) {
+        loaderQuarantined = true;
+        fail("loader RUN stuck; reboot required, DMA retained", idx);
+        return false;
+    }
     releaseLoaderStream(idx);
     clBuf.release(); bdlBuf.release();
     if (ok) {
