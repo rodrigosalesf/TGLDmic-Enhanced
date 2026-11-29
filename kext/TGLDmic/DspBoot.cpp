@@ -249,6 +249,11 @@ void TGLDmic::corePowerDown() {
 }
 
 bool TGLDmic::bootDsp() {
+    // ADL firmware and topology have not been validated; never use legacy fallback.
+    if (platformFamily == kPlatformAlderLake || platformFamily == kPlatformUnknown) {
+        fail("unsupported firmware platform", 0);
+        return false;
+    }
     bootState = 0;
     LOG("boot: === phase 2 DSP boot attempt (%s) ===", platformName());
     if (!ready || !memoryDecoded() || !inD0()) { fail("controller not ready", 0); return false; }
