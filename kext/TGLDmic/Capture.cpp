@@ -167,6 +167,7 @@ bool TGLDmic::dspAlive(bool logReason) {
 
 // Host stream prepare + IPC setup + host DMA run + IPC trigger start (hda_dsp_pcm_hw_params/trigger order)
 bool TGLDmic::pipelineStart() {
+    if (platformFamily == kPlatformAlderLake) { capFail("ADL capture profile not validated", 0); return false; }
     if (streaming) return true;
     const uint32_t idx = capInIndex, sd = sdOffset(idx);
     // Refuse only if the HDA driver itself is running this descriptor right now (RUN set while it is
@@ -214,6 +215,7 @@ void TGLDmic::pipelineStop() {
 IOReturn TGLDmic::gatedStart(OSObject *o, void *, void *, void *, void *) {
     auto self = OSDynamicCast(TGLDmic, o);
     if (!self) return kIOReturnBadArgument;
+    if (!self->serviceMode || self->platformFamily == kPlatformAlderLake) return kIOReturnUnsupported;
     if (self->startCount++ > 0 && self->streaming) return kIOReturnSuccess;
     // Hold power first: this wakes the HDA driver, which takes the controller out of reset.
     bool powered = self->holdPower();
@@ -300,7 +302,7 @@ IOReturn TGLDmic::clientStart() { return gate ? gate->runAction(gatedStart) : kI
 IOReturn TGLDmic::clientStop()  { return gate ? gate->runAction(gatedStop) : kIOReturnNotReady; }
 
 IOReturn TGLDmic::readPosition(uint64_t *dpibBytes, uint64_t *hostTime, uint64_t *gen) {
-    if (!streaming || !hda) return kIOReturnNotReady;
+    if (!streaming || !hda || !memoryDecoded() || !inD0()) return kIOReturnNotReady;
     uint32_t d = r32(VS_DPIB_BASE + VS_DPIB_STRIDE * capInIndex);
     *hostTime = mach_absolute_time();
     if (d == 0xFFFFFFFF) return kIOReturnNoDevice;
@@ -310,6 +312,7 @@ IOReturn TGLDmic::readPosition(uint64_t *dpibBytes, uint64_t *hostTime, uint64_t
 }
 
 IOMemoryDescriptor *TGLDmic::ringMemory() {
+    if (!serviceMode || platformFamily == kPlatformAlderLake) return nullptr;
     if (gate) gate->runAction(gatedEnsureBuffers);
     if (!ringBuf.mem) return nullptr;
     ringBuf.mem->retain();
