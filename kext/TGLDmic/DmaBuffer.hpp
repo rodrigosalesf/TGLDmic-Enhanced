@@ -4,6 +4,7 @@
 #include <IOKit/IOMapper.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <pexpert/pexpert.h>
+#include "EnhancedChecks.hpp"
 
 // One DMA-able buffer as the HDA controller sees it: contiguous, below 4 GB (the SOF page
 // table packs 20-bit page numbers), and addressed by IOVA so it works with VT-d on or off.
@@ -39,7 +40,7 @@ struct DmaBuffer {
             IOByteCount len = 0;
             iova = mem->getPhysicalSegment(0, &len, kIOMemoryMapperNone);
             OSSafeReleaseNULL(mapper);
-            if (!iova || len < size || iova + size > 0x100000000ULL) { release(); return false; }
+            if (len < size || !Enhanced::validPageRange(iova, size)) { release(); return false; }
             return true;
         }
         cmd = IODMACommand::withSpecification(kIODMACommandOutputHost64, 32, 0,
@@ -49,7 +50,7 @@ struct DmaBuffer {
         IODMACommand::Segment64 seg {};
         UInt64 off = 0; UInt32 n = 1;
         if (cmd->gen64IOVMSegments(&off, &seg, &n) != kIOReturnSuccess || n != 1 || seg.fLength < size ||
-            seg.fIOVMAddr + size > 0x100000000ULL) { release(); return false; }
+            !Enhanced::validPageRange(seg.fIOVMAddr, size)) { release(); return false; }
         iova = seg.fIOVMAddr;
         return true;
     }
