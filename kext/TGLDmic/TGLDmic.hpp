@@ -54,6 +54,13 @@ private:
     bool adlBootOnly {false}; // explicit experimental ROM test, never a capture profile
     bool loaderQuarantined {false};
     bool adlCapture {false};
+    bool adlService {false};
+    bool adlDspOwned {false};
+    uint32_t adlSavedSpb {0};
+    bool startAcerService();
+    bool stopAcerService();
+    void finishAcerService();
+    static IOReturn gatedPosition(OSObject *, void *, void *, void *, void *);
     bool captureOwned {false};
     bool captureQuarantined {false};
     bool captureAcer();

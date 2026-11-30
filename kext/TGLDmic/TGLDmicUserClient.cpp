@@ -1,6 +1,7 @@
 #include "TGLDmicUserClient.hpp"
 #include "TGLDmicShared.h"
 #include <IOKit/IOLib.h>
+#include <sys/kauth.h>
 
 #define super IOUserClient
 OSDefineMetaClassAndStructors(TGLDmicUserClient, IOUserClient)
@@ -17,12 +18,15 @@ bool TGLDmicUserClient::initWithTask(task_t owningTask, void *securityToken, UIn
     if (type != kTGLDmicUserClientType) return false;
     if (!super::initWithTask(owningTask, securityToken, type, properties)) return false;
     task = owningTask;
+    const uid_t uid = kauth_cred_getuid(kauth_cred_get());
+    trustedAudioClient = uid == 0 || uid == 202; // macOS _coreaudiod, verified at install time
     return true;
 }
 
 bool TGLDmicUserClient::start(IOService *provider) {
     owner = OSDynamicCast(TGLDmic, provider);
-    if (!owner || !super::start(provider)) return false;
+    if (!owner || (owner->getPlatformFamily() == TGLDmic::kPlatformAlderLake &&
+        (!owner->adlService || !trustedAudioClient)) || !super::start(provider)) { owner=nullptr; return false; }
     owner->retain();
     return true;
 }
@@ -61,9 +65,9 @@ IOReturn TGLDmicUserClient::sGetInfo(OSObject *target, void *, IOExternalMethodA
     args->scalarOutput[0] = kTGLDmicInterfaceVersion;
     args->scalarOutput[1] = self->owner->stateBits();
     args->scalarOutput[2] = TGLDmic::kRate;
-    args->scalarOutput[3] = TGLDmic::kChannels;
+    args->scalarOutput[3] = self->owner->adlService ? 2 : TGLDmic::kChannels;
     args->scalarOutput[4] = TGLDmic::kRingBytes;
-    args->scalarOutput[5] = TGLDmic::kFrameBytes;
+    args->scalarOutput[5] = self->owner->adlService ? 8 : TGLDmic::kFrameBytes;
     return kIOReturnSuccess;
 }
 

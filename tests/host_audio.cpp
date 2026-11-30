@@ -3,6 +3,10 @@
 #include <cstdint>
 using namespace EnhancedAudio;
 int main() {
+    assert(EnhancedAudio::readableWindow(100,128,300,8192,256));
+    assert(!EnhancedAudio::readableWindow(299,128,300,8192,256));
+    assert(!EnhancedAudio::readableWindow(1,128,9000,8192,256));
+    assert(!EnhancedAudio::readableWindow(UINT64_MAX,1,100,8192,256));
     assert(validGeometry(1,65536,4));
     assert(validGeometry(2,65536,8));
     assert(validGeometry(4,65536,16));

@@ -225,8 +225,9 @@ bool TGLDmic::start(IOService *provider) {
     if (platformFamily == kPlatformAlderLake) {
         // Runtime PCI match plus explicit opt-in; never enable the HP capture pipeline.
         adlBootOnly = Enhanced::adlBootCandidate(pciId, pci->configRead32(0x2C), kSofAdlRiSize,
-                                                bootArg("-tgldmicadlboot") || bootArg("-tgldmicadlcap"));
-        adlCapture = adlBootOnly && bootArg("-tgldmicadlcap");
+                                                bootArg("-tgldmicadlboot") || bootArg("-tgldmicadlcap") || bootArg("-tgldmicadlsvc"));
+        adlService = adlBootOnly && bootArg("-tgldmicadlsvc") && !bootArg("-tgldmicadlcap");
+        adlCapture = adlBootOnly && (bootArg("-tgldmicadlcap") || adlService);
         setProperty("PlatformFamily", platformName());
         setProperty("PciVendorDeviceId", pciId, 32);
         setProperty("PciSubsystemVendorDeviceId", pci->configRead32(0x2C), 32);
@@ -244,7 +245,7 @@ bool TGLDmic::start(IOService *provider) {
             LOG("Alder Lake: PCI-only observer; firmware and capture disabled");
             return true;
         }
-        LOG("Alder Lake: explicit boot-only experiment, capture disabled");
+        LOG("Alder Lake: %s", adlService ? "experimental CoreAudio service, on-demand DSP" : adlCapture ? "one-shot stereo capture" : "boot-only experiment");
     }
     readDsp = bootArg("-tgldmicdsp");
     captureRequested = bootArg("-tgldmiccap");
@@ -255,9 +256,10 @@ bool TGLDmic::start(IOService *provider) {
     if (PE_parse_boot_argn("tgldmicdelay", &delay, sizeof(delay)) && delay >= 10 && delay <= 170) bootDelaySec = delay;
     keepRunning = bootArg("-tgldmickeep");
     if (adlBootOnly) {
-        readDsp = serviceMode = keepRunning = false;
-        captureRequested = adlCapture;
-        bootRequested = true;
+        readDsp = keepRunning = false;
+        serviceMode = adlService;
+        captureRequested = adlCapture && !adlService;
+        bootRequested = !adlService;
         bootDelaySec = 60; // observe candidate streams before the one-shot ROM test
     }
 
@@ -294,7 +296,7 @@ bool TGLDmic::start(IOService *provider) {
             timer->setTimeoutMS(kPollMs);
     }
     publish();
-    if (!adlBootOnly) registerService();
+    if (!adlBootOnly || (adlService && gate && timer)) registerService();
     return true;
 }
 
@@ -324,7 +326,7 @@ void TGLDmic::snapshot(bool verbose) {
     // HDA driver's link streams. Also skip our capture descriptor while we own it.
     uint32_t ours = ppOffset ? (r32(ppOffset + HDA::PP_PPCTL) & 0x3FFFFFFF) : 0;
     if (ours == 0x3FFFFFFF) ours = 0;                    // all-ones read: ignore
-    if (streaming || setupDone) ours |= 1u << 6;
+    if (streaming || setupDone || captureOwned) ours |= 1u << capInIndex;
     for (uint32_t i = 0; i < total; i++) {
         if (ours & (1u << i)) continue;
         uint32_t base = HDA::SD_BASE + i * HDA::SD_STRIDE;
@@ -357,6 +359,11 @@ void TGLDmic::publish() {
         setProperty("Streaming", streaming);
         setProperty("StreamGeneration", generation, 64);
         setProperty("PowerHold", pmState == 1);
+        if (adlService) {
+            setProperty("ADLServiceAllowed", true);
+            setProperty("CaptureQuarantined", captureQuarantined || loaderQuarantined);
+            if (captureResult[0]) setProperty("CaptureResult", captureResult);
+        }
     }
     setProperty("StreamsIn", numIn, 32);
     setProperty("StreamsOut", numOut, 32);
@@ -432,6 +439,13 @@ IOReturn TGLDmic::gatedShutdown(OSObject *o, void *, void *, void *, void *) {
     auto self = OSDynamicCast(TGLDmic, o);
     if (!self) return kIOReturnBadArgument;
     if (self->loaderQuarantined || self->captureQuarantined) return kIOReturnNotReady; // do not free/modify suspect DMA during teardown
+    if (self->adlService) {
+        self->finishAcerService();
+        if (self->captureQuarantined) return kIOReturnNotReady;
+        self->startCount = 0;
+        self->releaseCaptureBuffers();
+        return kIOReturnSuccess;
+    }
     if (self->streaming || self->setupDone) self->pipelineStop();
     self->startCount = 0;
     if (self->bootState == 1 && self->keepRunning) self->corePowerDown();

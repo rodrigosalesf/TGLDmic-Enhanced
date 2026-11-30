@@ -7,6 +7,10 @@ constexpr bool validGeometry(uint64_t channels, uint64_t bytes, uint64_t frameBy
     return (channels == 1 || channels == 2 || channels == 4) &&
            bytes == 65536 && frameBytes == channels * 4 && bytes % frameBytes == 0;
 }
+constexpr bool readableWindow(uint64_t start, uint64_t count, uint64_t produced, uint64_t capacity, uint64_t guard) {
+    return count <= capacity && guard < capacity && start <= produced && count <= produced-start &&
+           produced-start <= capacity-guard;
+}
 inline float clip(float v) { return v > 1.f ? 1.f : v < -1.f ? -1.f : v; }
 inline void stereo(const int32_t *f, uint32_t channels, int mode, float gain, float *out) {
     const float scale = gain / 2147483648.f;
