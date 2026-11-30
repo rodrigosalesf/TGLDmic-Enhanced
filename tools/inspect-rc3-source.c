@@ -30,6 +30,15 @@ int main(void) {
         UInt32 source=0; sz=sizeof(source);
         OSStatus e=get(ids[i],kAudioDevicePropertyDataSource,kAudioObjectPropertyScopeInput,&sz,&source);
         printf("Input DataSource: 0x%08x (%c%c%c%c), status %d\n",(unsigned)source,(int)(source>>24)&255,(int)(source>>16)&255,(int)(source>>8)&255,(int)source&255,(int)e);
+        if (!e) {
+            CFStringRef sourceName=NULL;
+            AudioValueTranslation tr={&source,sizeof(source),&sourceName,sizeof(sourceName)};
+            sz=sizeof(tr);
+            OSStatus nameStatus=get(ids[i],kAudioDevicePropertyDataSourceNameForIDCFString,kAudioObjectPropertyScopeInput,&sz,&tr);
+            char name[512]={0};
+            if(!nameStatus && sourceName) { CFStringGetCString(sourceName,name,sizeof(name),kCFStringEncodingUTF8); CFRelease(sourceName); }
+            printf("DataSource name: %s, status %d\n",name,(int)nameStatus);
+        }
         UInt32 sources[16]={0}; sz=sizeof(sources);
         e=get(ids[i],kAudioDevicePropertyDataSources,kAudioObjectPropertyScopeInput,&sz,sources);
         printf("DataSources status %d, count %u\n",(int)e,e?0:(unsigned)(sz/sizeof(UInt32)));
