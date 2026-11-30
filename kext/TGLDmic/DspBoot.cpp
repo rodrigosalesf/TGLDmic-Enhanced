@@ -421,11 +421,12 @@ bool TGLDmic::bootDsp() {
         uint32_t msg = v & 0x7FFFFFFF;
         uint32_t hdr0 = d32(DSP::MBOX_UP), hdr1 = d32(DSP::MBOX_UP + 4);
         LOG("boot: DSP message 0x%08x, mailbox hdr size %u cmd 0x%08x", msg, hdr0, hdr1);
-        dw32(DSP::HIPCTDR, d32(DSP::HIPCTDR) | DSP::IPC_BUSY);              // W1C: accept
+        // Copy version before acknowledging the DSP, which may reuse the mailbox.
+        uint32_t abi = (adl && hdr0 >= 68 && hdr0 <= 4096) ? d32(DSP::MBOX_UP + 64) : 0;
+        dw32(DSP::HIPCTDR, v | DSP::IPC_BUSY);                           // W1C: accept
         dw32(DSP::HIPCTDA, d32(DSP::HIPCTDA) | DSP::IPC_DONE);              // done
         if (adl) {
             // sof_ipc_fw_ready.version.abi_version at byte 64 (Linux include/sound/sof/info.h).
-            uint32_t abi = hdr0 >= 68 ? d32(DSP::MBOX_UP + 64) : 0;
             setProperty("FirmwareABI", abi, 32);
             if (abi != AcerDmic::firmwareAbi) { fail("FW_READY ABI mismatch", abi); break; }
         }

@@ -235,6 +235,9 @@ bool TGLDmic::start(IOService *provider) {
         setProperty("FirmwareBootAllowed", adlBootOnly);
         setProperty("ADLCaptureAllowed", adlCapture);
         setProperty("ADLProfile", "Acer A515-57 / IPC3 / 2ch 48k");
+        setProperty("CaptureChannels", 2ULL, 32);
+        setProperty("CaptureFrameBytes", 8ULL, 32);
+        setProperty("CaptureSampleRate", 48000ULL, 32);
         setProperty("FirmwareCandidate", "sof-adl.ri");
         setProperty("FirmwareCandidateBytes", kSofAdlRiSize, 32);
         if (!adlBootOnly) {
