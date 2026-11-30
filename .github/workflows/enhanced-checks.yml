@@ -41,18 +41,19 @@ jobs:
           make -C hal
           plutil -lint kext/build/TGLDmic.kext/Contents/Info.plist hal/build/TGLDmic.driver/Contents/Info.plist
           nm kext/build/TGLDmic.kext/Contents/MacOS/TGLDmic | grep kSofAdlRiSize
-      - name: Package Acer RC2 CoreAudio artifact
+      - name: Verify HAL native source property contract
         run: |
-          mkdir -p dist/ADL-Experimental
-          cp -R kext/build/TGLDmic.kext dist/ADL-Experimental/
-          cp tools/collect-acer-dmic.sh tools/collect-enhanced-hardware.sh tools/parse-nhlt.py dist/ADL-Experimental/
-          cp LICENSE firmware/LICENCE.Intel dist/ADL-Experimental/
-          curl --fail --location --silent --show-error https://raw.githubusercontent.com/thesofproject/sof-bin/68300546a0279f7b244c223606bfcf760c00136f/LICENCE.Intel -o dist/ADL-Experimental/SOF-2.2-LICENCE.Intel
-          cp -R hal/build/TGLDmic.driver dist/ADL-Experimental/
-          cp hal/build/tgldmic-probe docs/ACER-RC2.md tools/validate-acer-macos.sh tools/install-rc2-hal.sh tools/uninstall-rc2-hal.sh dist/ADL-Experimental/
-          shasum -a 256 dist/ADL-Experimental/TGLDmic.kext/Contents/MacOS/TGLDmic > dist/ADL-Experimental/SHA256SUMS.txt
-          shasum -a 256 dist/ADL-Experimental/TGLDmic.driver/Contents/MacOS/TGLDmic >> dist/ADL-Experimental/SHA256SUMS.txt
+          clang++ -arch x86_64 -std=c++17 -Wall -Wextra -Wno-unused-parameter tests/hal_source_contract.cpp -framework CoreAudio -framework CoreFoundation -framework IOKit -o /tmp/hal_source_contract
+          /tmp/hal_source_contract
+          clang -arch x86_64 -Wall -Wextra tools/inspect-rc3-source.c -framework CoreAudio -framework CoreFoundation -o /tmp/inspect-rc3-source
+          bash -n tools/install-rc3-hal.sh tools/rollback-rc3-hal.sh tools/validate-rc3-siri.sh
+      - name: Package Acer RC3 HAL-only artifact
+        run: |
+          mkdir -p dist/RC3-HAL
+          cp -R hal/build/TGLDmic.driver dist/RC3-HAL/
+          cp /tmp/inspect-rc3-source docs/ACER-RC3.md LICENSE tools/install-rc3-hal.sh tools/rollback-rc3-hal.sh tools/validate-rc3-siri.sh dist/RC3-HAL/
+          (cd dist/RC3-HAL && shasum -a 256 TGLDmic.driver/Contents/MacOS/TGLDmic inspect-rc3-source > SHA256SUMS.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: Acer-ADL-RC2
-          path: dist/ADL-Experimental/
+          name: Acer-ADL-RC3-HAL
+          path: dist/RC3-HAL/
