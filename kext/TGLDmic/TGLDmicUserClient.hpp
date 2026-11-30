@@ -21,6 +21,7 @@ private:
     TGLDmic *owner {nullptr};
     task_t task {nullptr};
     bool started {false};
+    bool trustedAudioClient {false};
 
     static IOReturn sGetInfo(OSObject *target, void *ref, IOExternalMethodArguments *args);
     static IOReturn sStart(OSObject *target, void *ref, IOExternalMethodArguments *args);

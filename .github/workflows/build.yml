@@ -1,11 +1,8 @@
 name: build
 on:
-  push:
-    branches: ['**']
-    tags: ['v*']
   workflow_dispatch:
 permissions:
-  contents: write          # needed only for publishing releases on v* tags
+  contents: read
 jobs:
   build:
     runs-on: macos-15-intel
@@ -85,10 +82,3 @@ jobs:
           name: TGLDmic-${{ steps.ver.outputs.v }}-pkg
           path: dist/TGLDmic-${{ steps.ver.outputs.v }}.pkg
 
-      - name: GitHub Release (on v* tags)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            dist/TGLDmic-${{ steps.ver.outputs.v }}-kext.zip
-            dist/TGLDmic-${{ steps.ver.outputs.v }}.pkg

@@ -1,8 +1,11 @@
 #include "TGLDmic.hpp"
 #include "Regs.hpp"
+#include "EnhancedChecks.hpp"
 #include "TGLDmicShared.h"
 #include <IOKit/IOLib.h>
 #include <libkern/version.h>
+
+extern "C" const unsigned int kSofAdlRiSize;
 
 #define super IOService
 OSDefineMetaClassAndStructors(TGLDmic, IOService)
@@ -83,6 +86,7 @@ const char *TGLDmic::platformName() const {
     switch (platformFamily) {
         case kPlatformCometLake: return "Comet Lake / Cannon Lake (cAVS 1.8)";
         case kPlatformTigerLake: return "Tiger Lake (cAVS 2.5)";
+        case kPlatformAlderLake: return "Alder Lake (cAVS 2.5 candidate, PCI-only)";
         default: return "Unknown";
     }
 }
@@ -99,6 +103,14 @@ IOService *TGLDmic::probe(IOService *provider, SInt32 *score) {
     if (vendor != 0x8086) {
         IOLog("TGLDmic: probe: unexpected PCI vendor %04x (id %08x), not attaching\n", vendor, pciId);
         return nullptr;
+    }
+
+    // Physical PCI configuration wins over spoofed registry properties and boot overrides.
+    // Do not let ADL fall through to the existing TGL/CML firmware paths.
+    if (device == 0x51C8) {
+        platformFamily = kPlatformAlderLake;
+        IOLog("TGLDmic: Alder Lake candidate 8086:51c8; PCI-only observer\n");
+        return super::probe(provider, score);
     }
 
     platformFamily = kPlatformUnknown;
@@ -169,8 +181,8 @@ bool TGLDmic::memoryDecoded() {
 // Only trust BAR0 once memory decoding is on, the device is in D0 and GCAP looks sane.
 bool TGLDmic::tryInit() {
     if (ready) return true;
-    if (!memoryDecoded() || !inD0()) return false;
-    if (!(r32(HDA::GCTL) & 1)) {                     // CRST=0: HDA driver idle; registers read 0 until it wakes
+    if (!hda || !memoryDecoded() || !inD0()) return false;
+    if (r32(HDA::GCTL) == UINT32_MAX || !(r32(HDA::GCTL) & 1)) {                     // CRST=0: HDA driver idle; registers read 0 until it wakes
         if (!resetLogged) { LOG("controller held in reset (GCTL 0x%08x) - HDA driver idle", r32(HDA::GCTL)); resetLogged = true; }
         return false;
     }
@@ -180,6 +192,8 @@ bool TGLDmic::tryInit() {
     numOut = (gcap >> 12) & 0xF; numIn = (gcap >> 8) & 0xF; numBidi = (gcap >> 3) & 0x1F;
     LOG("GCAP 0x%04x: %u in, %u out, %u bidi; HDA %u.%u; GCTL 0x%08x STATESTS 0x%04x (after %u bad reads)",
         gcap, numIn, numOut, numBidi, r8(HDA::VMAJ), r8(HDA::VMIN), r32(HDA::GCTL), r16(HDA::STATESTS), badReads);
+    if (numIn + numOut + numBidi > 30) return false;
+    ppOffset = mlOffset = spbOffset = drsmOffset = 0;
     walkCapabilities();
     if (!ppOffset) {                                  // controller went away mid-walk (D3/reset): try again
         if (++capRetries <= 3) LOG("capability list unreadable (LLCH 0x%08x) - retrying", memoryDecoded() ? r32(HDA::LLCH) : 0);
@@ -208,6 +222,31 @@ bool TGLDmic::start(IOService *provider) {
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
     pci->retain();
+    if (platformFamily == kPlatformAlderLake) {
+        // Runtime PCI match plus explicit opt-in; never enable the HP capture pipeline.
+        adlBootOnly = Enhanced::adlBootCandidate(pciId, pci->configRead32(0x2C), kSofAdlRiSize,
+                                                bootArg("-tgldmicadlboot") || bootArg("-tgldmicadlcap") || bootArg("-tgldmicadlsvc"));
+        adlService = adlBootOnly && bootArg("-tgldmicadlsvc") && !bootArg("-tgldmicadlcap");
+        adlCapture = adlBootOnly && (bootArg("-tgldmicadlcap") || adlService);
+        setProperty("PlatformFamily", platformName());
+        setProperty("PciVendorDeviceId", pciId, 32);
+        setProperty("PciSubsystemVendorDeviceId", pci->configRead32(0x2C), 32);
+        setProperty("TGLDmicPhase", 1ULL, 32);
+        setProperty("EnhancedObserverOnly", !adlBootOnly);
+        setProperty("FirmwareBootAllowed", adlBootOnly);
+        setProperty("ADLCaptureAllowed", adlCapture);
+        setProperty("ADLProfile", "Acer A515-57 / IPC3 / 2ch 48k");
+        setProperty("CaptureChannels", 2ULL, 32);
+        setProperty("CaptureFrameBytes", 8ULL, 32);
+        setProperty("CaptureSampleRate", 48000ULL, 32);
+        setProperty("FirmwareCandidate", "sof-adl.ri");
+        setProperty("FirmwareCandidateBytes", kSofAdlRiSize, 32);
+        if (!adlBootOnly) {
+            LOG("Alder Lake: PCI-only observer; firmware and capture disabled");
+            return true;
+        }
+        LOG("Alder Lake: %s", adlService ? "experimental CoreAudio service, on-demand DSP" : adlCapture ? "one-shot stereo capture" : "boot-only experiment");
+    }
     readDsp = bootArg("-tgldmicdsp");
     captureRequested = bootArg("-tgldmiccap");
     serviceMode = bootArg("-tgldmic") && !captureRequested;
@@ -216,6 +255,13 @@ bool TGLDmic::start(IOService *provider) {
     uint32_t delay = 0;
     if (PE_parse_boot_argn("tgldmicdelay", &delay, sizeof(delay)) && delay >= 10 && delay <= 170) bootDelaySec = delay;
     keepRunning = bootArg("-tgldmickeep");
+    if (adlBootOnly) {
+        readDsp = keepRunning = false;
+        serviceMode = adlService;
+        captureRequested = adlCapture && !adlService;
+        bootRequested = !adlService;
+        bootDelaySec = 60; // observe candidate streams before the one-shot ROM test
+    }
 
     LOG("TGLDmic v%s on %s (Darwin %d.%d), dsp-reads=%s, dsp-boot=%s%s",
         kTGLDmicVersionString, provider->getName(), version_major, version_minor, readDsp ? "on" : "off",
@@ -224,7 +270,7 @@ bool TGLDmic::start(IOService *provider) {
                            bootDelaySec, serviceMode ? " (service mode: DSP stays up, mic exposed to Core Audio)" : "");
 
     bar0 = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
-    if (!bar0) { LOG("cannot map BAR0"); return false; }
+    if (!bar0 || bar0->getLength() < 0x1100) { LOG("BAR0 missing or too small"); OSSafeReleaseNULL(bar0); return false; }
     hda = reinterpret_cast<volatile uint8_t *>(bar0->getVirtualAddress());
     LOG("BAR0 phys 0x%llx len 0x%llx", (unsigned long long)bar0->getPhysicalAddress(),
         (unsigned long long)bar0->getLength());
@@ -250,13 +296,13 @@ bool TGLDmic::start(IOService *provider) {
             timer->setTimeoutMS(kPollMs);
     }
     publish();
-    registerService();
+    if (!adlBootOnly || (adlService && gate && timer)) registerService();
     return true;
 }
 
 void TGLDmic::walkCapabilities() {
     uint32_t off = r32(HDA::LLCH) & HDA::CAP_NEXT_MASK;
-    for (int n = 0; off && off < bar0->getLength() && n < 10; n++) {
+    for (int n = 0; off && !(off & 3) && off + 12u <= bar0->getLength() && n < 10; n++) {
         uint32_t hdr = r32(off);
         uint32_t id = (hdr & HDA::CAP_ID_MASK) >> HDA::CAP_ID_SHIFT;
         switch (id) {
@@ -280,7 +326,7 @@ void TGLDmic::snapshot(bool verbose) {
     // HDA driver's link streams. Also skip our capture descriptor while we own it.
     uint32_t ours = ppOffset ? (r32(ppOffset + HDA::PP_PPCTL) & 0x3FFFFFFF) : 0;
     if (ours == 0x3FFFFFFF) ours = 0;                    // all-ones read: ignore
-    if (streaming || setupDone) ours |= 1u << 6;
+    if (streaming || setupDone || captureOwned) ours |= 1u << capInIndex;
     for (uint32_t i = 0; i < total; i++) {
         if (ours & (1u << i)) continue;
         uint32_t base = HDA::SD_BASE + i * HDA::SD_STRIDE;
@@ -313,6 +359,11 @@ void TGLDmic::publish() {
         setProperty("Streaming", streaming);
         setProperty("StreamGeneration", generation, 64);
         setProperty("PowerHold", pmState == 1);
+        if (adlService) {
+            setProperty("ADLServiceAllowed", true);
+            setProperty("CaptureQuarantined", captureQuarantined || loaderQuarantined);
+            if (captureResult[0]) setProperty("CaptureResult", captureResult);
+        }
     }
     setProperty("StreamsIn", numIn, 32);
     setProperty("StreamsOut", numOut, 32);
@@ -338,8 +389,8 @@ void TGLDmic::publish() {
     setProperty("PlatformFamily", platformName());
     setProperty("PciVendorDeviceId", pciId, 32);
     if (logRing) { if (auto copy = OSArray::withArray(logRing)) { setProperty("Log", copy); copy->release(); } }
-    if (ready && ppOffset && hda) setProperty("PPCTL", r32(ppOffset + HDA::PP_PPCTL), 32);
-    if (ready && dsp) setProperty("ADSPCS", d32(DSP::ADSPCS), 32);
+    if (ready && ppOffset && hda && memoryDecoded() && inD0()) setProperty("PPCTL", r32(ppOffset + HDA::PP_PPCTL), 32);
+    if (ready && dsp && memoryDecoded() && inD0()) setProperty("ADSPCS", d32(DSP::ADSPCS), 32);
     if (!ready) return;
     // Suggested spare descriptors for the DSP path: highest input and highest output not used by AppleHDA.
     int spareIn = -1, spareOut = -1;
@@ -387,6 +438,14 @@ void TGLDmic::timerFired(OSObject *owner, IOTimerEventSource *sender) {
 IOReturn TGLDmic::gatedShutdown(OSObject *o, void *, void *, void *, void *) {
     auto self = OSDynamicCast(TGLDmic, o);
     if (!self) return kIOReturnBadArgument;
+    if (self->loaderQuarantined || self->captureQuarantined) return kIOReturnNotReady; // do not free/modify suspect DMA during teardown
+    if (self->adlService) {
+        self->finishAcerService();
+        if (self->captureQuarantined) return kIOReturnNotReady;
+        self->startCount = 0;
+        self->releaseCaptureBuffers();
+        return kIOReturnSuccess;
+    }
     if (self->streaming || self->setupDone) self->pipelineStop();
     self->startCount = 0;
     if (self->bootState == 1 && self->keepRunning) self->corePowerDown();
@@ -396,6 +455,10 @@ IOReturn TGLDmic::gatedShutdown(OSObject *o, void *, void *, void *, void *) {
 }
 
 void TGLDmic::stop(IOService *provider) {
+    if (platformFamily == kPlatformAlderLake && !adlBootOnly) {
+        super::stop(provider);
+        return;
+    }
     if (gate) gate->runAction(gatedShutdown); else gatedShutdown(this, nullptr, nullptr, nullptr, nullptr);
     if (pmJoined) { PMstop(); pmJoined = false; }
     OSSafeReleaseNULL(pmParent);

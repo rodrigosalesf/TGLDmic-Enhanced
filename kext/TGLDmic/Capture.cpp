@@ -4,6 +4,8 @@
 #include "TGLDmic.hpp"
 #include "Regs.hpp"
 #include "IpcReplay.hpp"
+#include "AcerDmicProfile.hpp"
+#include "EnhancedChecks.hpp"
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 
@@ -29,7 +31,7 @@ void TGLDmic::capFail(const char *what, uint32_t value) {
 
 void TGLDmic::ackDspNotification() {
     uint32_t tdr = d32(DSP::HIPCTDR);
-    if (!(tdr & DSP::IPC_BUSY)) return;
+    if (tdr == 0xFFFFFFFF || !(tdr & DSP::IPC_BUSY)) return;
     LOG("cap: DSP notification 0x%08x (mbox hdr size %u cmd 0x%08x)", tdr & 0x7FFFFFFF,
         d32(DSP::MBOX_UP), d32(DSP::MBOX_UP + 4));
     dw32(DSP::HIPCTDR, tdr | DSP::IPC_BUSY);                  // W1C
@@ -39,12 +41,18 @@ void TGLDmic::ackDspNotification() {
 // IPC3 on cAVS 2.5: message in host_box (0xA0000), HIPCIDR = BUSY; DSP sets HIPCIDA.DONE and
 // writes the reply {size, cmd, error, ...} back into host_box.
 bool TGLDmic::ipcSend(const uint32_t *msg, uint32_t words, uint32_t *reply, uint32_t replyWords) {
+    if (!msg || words < 2 || !Enhanced::ipcRequest(words, msg[0]) ||
+        replyWords > 64 || (replyWords && !reply) || !dsp || !bar4 ||
+        bar4->getLength() < DSP::MBOX_DOWN + 256u) {
+        LOG("cap: invalid IPC request or mailbox"); return false;
+    }
     if (d32(DSP::HIPCIDR) & DSP::IPC_BUSY) { LOG("cap: IPC channel busy before send"); return false; }
     for (uint32_t i = 0; i < words; i++) dw32(DSP::MBOX_DOWN + 4 * i, msg[i]);
     dw32(DSP::HIPCIDR, DSP::IPC_BUSY);
     uint32_t a = 0;
     for (uint32_t t = 0; t < 500000; t += 10) {
         a = d32(DSP::HIPCIDA);
+        if (a == 0xFFFFFFFF) return false;
         if (a & DSP::IPC_DONE) break;
         ackDspNotification();
         IODelay(10);
@@ -52,8 +60,12 @@ bool TGLDmic::ipcSend(const uint32_t *msg, uint32_t words, uint32_t *reply, uint
     if (!(a & DSP::IPC_DONE)) { LOG("cap: IPC 0x%08x timeout, HIPCIDR 0x%08x", msg[1], d32(DSP::HIPCIDR)); return false; }
     uint32_t rsize = d32(DSP::MBOX_DOWN), rcmd = d32(DSP::MBOX_DOWN + 4);
     int32_t err = (int32_t)d32(DSP::MBOX_DOWN + 8);
-    for (uint32_t i = 0; reply && i < replyWords; i++) reply[i] = d32(DSP::MBOX_DOWN + 4 * i);
+    const bool valid = Enhanced::ipcReply(rsize, bar4->getLength() - DSP::MBOX_DOWN) &&
+                       rsize <= 256;
+    for (uint32_t i = 0; reply && i < replyWords; i++)
+        reply[i] = valid && i < rsize / 4 ? d32(DSP::MBOX_DOWN + 4 * i) : 0;
     dw32(DSP::HIPCIDA, a | DSP::IPC_DONE);                    // W1C
+    if (!valid) { LOG("cap: malformed IPC reply size %u", rsize); return false; }
     if (err < 0) { LOG("cap: IPC 0x%08x -> error %d (reply size %u cmd 0x%08x)", msg[1], err, rsize, rcmd); return false; }
     return true;
 }
@@ -62,14 +74,14 @@ bool TGLDmic::replay(const IpcMsg *list, uint32_t count, const char *phase) {
     for (uint32_t i = 0; i < count; i++) {
         const IpcMsg &m = list[i];
         uint32_t buf[64];
-        if (m.words > COUNT(buf)) { capFail("IPC message too large", m.words); return false; }
+        if (!m.data || m.words < 2 || m.words > COUNT(buf) || !Enhanced::ipcRequest(m.words, m.data[0]) || m.data[1] != m.cmd || (m.patch == kPatchPcmParams && m.words <= kPcmParamPeriod)) { capFail("IPC message too large", m.words); return false; }
         memcpy(buf, m.data, m.words * 4);
         uint32_t reply[5] {};
         if (m.patch == kPatchPcmParams) {
             buf[kPcmParamPhy] = (uint32_t)ptBuf.iova;
             buf[kPcmParamPages] = PAGES;
             buf[kPcmParamSize] = RING_BYTES;
-            buf[kPcmParamTagCh] = (4u << 16) | capStreamTag;
+            buf[kPcmParamTagCh] = ((adlCapture ? AcerDmic::channels : 4u) << 16) | capStreamTag;
             buf[kPcmParamPeriod] = PERIOD_BYTES;
         }
         if (!ipcSend(buf, m.words, reply, 5)) {
@@ -83,6 +95,14 @@ bool TGLDmic::replay(const IpcMsg *list, uint32_t count, const char *phase) {
 }
 
 bool TGLDmic::prepareCaptureStream(uint32_t idx, uint32_t tag) {
+    if (!Enhanced::validStream(idx, numIn, tag) ||
+        !ringBuf.virt || !ptBuf.virt || !capBdl.virt ||
+        !Enhanced::validPageRange(ringBuf.iova, RING_BYTES) ||
+        !Enhanced::validPageRange(ptBuf.iova, 4096) ||
+        !Enhanced::validPageRange(capBdl.iova, 4096) ||
+        ringBuf.size < RING_BYTES || ptBuf.size < 4096 || capBdl.size < 4096) {
+        capFail("invalid DMA range or stream", idx); return false;
+    }
     uint32_t sd = sdOffset(idx);
     // page table for the DSP host component: 20-bit PFNs packed 2.5 bytes each (snd_sof_create_page_table)
     uint8_t *pt = ptBuf.virt;
@@ -106,7 +126,7 @@ bool TGLDmic::prepareCaptureStream(uint32_t idx, uint32_t tag) {
     w32(sd + HDA::SD_BDPL, 0); w32(sd + HDA::SD_BDPU, 0);
     w32(sd, (r32(sd) & ~SD_TAG_MASK) | (tag << HDA::SD_CTL_TAG_SHIFT));
     w32(sd + HDA::SD_CBL, RING_BYTES);
-    w16(sd + HDA::SD_FMT, FMT_48K_32BIT_4CH);
+    w16(sd + HDA::SD_FMT, adlCapture ? AcerDmic::hdaFormat : FMT_48K_32BIT_4CH);
     w16(sd + HDA::SD_LVI, RING_BYTES / PERIOD_BYTES - 1);
     w32(sd + HDA::SD_BDPL, (uint32_t)capBdl.iova);
     w32(sd + HDA::SD_BDPU, (uint32_t)(capBdl.iova >> 32));
@@ -148,6 +168,7 @@ bool TGLDmic::dspAlive(bool logReason) {
 
 // Host stream prepare + IPC setup + host DMA run + IPC trigger start (hda_dsp_pcm_hw_params/trigger order)
 bool TGLDmic::pipelineStart() {
+    if (platformFamily == kPlatformAlderLake) return adlService && startAcerService();
     if (streaming) return true;
     const uint32_t idx = capInIndex, sd = sdOffset(idx);
     // Refuse only if the HDA driver itself is running this descriptor right now (RUN set while it is
@@ -176,6 +197,7 @@ bool TGLDmic::pipelineStart() {
 
 // IPC trigger stop, host DMA stop, PCM free, free widgets, release the descriptor (hda_dsp_pcm_trigger/hw_free)
 void TGLDmic::pipelineStop() {
+    if (adlService) { stopAcerService(); return; }
     const uint32_t idx = capInIndex, sd = sdOffset(idx);
     if (triggered && dsp) replay(kIpc_stop, 1, "stop");
     w32(sd, r32(sd) & ~(HDA::SD_CTL_RUN | SD_CTL_INT_MASK));
@@ -195,6 +217,9 @@ void TGLDmic::pipelineStop() {
 IOReturn TGLDmic::gatedStart(OSObject *o, void *, void *, void *, void *) {
     auto self = OSDynamicCast(TGLDmic, o);
     if (!self) return kIOReturnBadArgument;
+    if (!self->serviceMode || (self->platformFamily == kPlatformAlderLake && !self->adlService)) return kIOReturnUnsupported;
+    if (self->adlService && (self->captureQuarantined || self->loaderQuarantined || !self->ready || self->samples < 15)) return kIOReturnNotReady;
+    if (self->adlService && self->startCount) return kIOReturnExclusiveAccess;
     if (self->startCount++ > 0 && self->streaming) return kIOReturnSuccess;
     // Hold power first: this wakes the HDA driver, which takes the controller out of reset.
     bool powered = self->holdPower();
@@ -209,14 +234,16 @@ IOReturn TGLDmic::gatedStart(OSObject *o, void *, void *, void *, void *) {
         self->keepRunning = true;
         if (!self->bootDsp()) {
             self->startCount--;
-            if (self->startCount == 0) { self->keepRunning = false; self->releasePower(); }
+            if (self->startCount == 0) { self->keepRunning = false; if (!self->loaderQuarantined) self->releasePower(); }
             self->publish();
             return kIOReturnNoDevice;
         }
     }
+    if (self->adlService) self->adlDspOwned = true;
     bool ok = self->pipelineStart();
     if (!ok && --self->startCount == 0) {
-        self->corePowerDown(); self->gating(true); self->keepRunning = false; self->releasePower();
+        if (self->adlService) self->finishAcerService();
+        else { self->corePowerDown(); self->gating(true); self->keepRunning = false; self->releasePower(); }
     }
     self->LOG("svc: start (clients %u) -> %s", self->startCount, ok ? "streaming" : self->captureResult);
     self->publish();
@@ -229,6 +256,11 @@ IOReturn TGLDmic::gatedStop(OSObject *o, void *, void *, void *, void *) {
     if (self->startCount == 0) return kIOReturnSuccess;
     if (--self->startCount == 0) {
         // Last client: stop the pipeline, power the DSP down cleanly, let the controller idle again.
+        if (self->adlService) {
+            self->finishAcerService();
+            self->publish();
+            return self->captureQuarantined ? kIOReturnIOError : kIOReturnSuccess;
+        }
         if (self->streaming || self->setupDone) self->pipelineStop();
         self->corePowerDown();
         self->gating(true);
@@ -244,6 +276,11 @@ IOReturn TGLDmic::gatedStop(OSObject *o, void *, void *, void *, void *) {
 IOReturn TGLDmic::gatedPowerLost(OSObject *o, void *, void *, void *, void *) {
     auto self = OSDynamicCast(TGLDmic, o);
     if (!self) return kIOReturnBadArgument;
+    if (self->adlService) {
+        self->finishAcerService();
+        self->publish();
+        return kIOReturnSuccess;
+    }
     if (self->streaming || self->setupDone) {
         self->LOG("svc: power going down while streaming - stopping pipeline");
         self->pipelineStop();
@@ -281,7 +318,8 @@ IOReturn TGLDmic::clientStart() { return gate ? gate->runAction(gatedStart) : kI
 IOReturn TGLDmic::clientStop()  { return gate ? gate->runAction(gatedStop) : kIOReturnNotReady; }
 
 IOReturn TGLDmic::readPosition(uint64_t *dpibBytes, uint64_t *hostTime, uint64_t *gen) {
-    if (!streaming || !hda) return kIOReturnNotReady;
+    if (adlService) return gate ? gate->runAction(gatedPosition, dpibBytes, hostTime, gen) : kIOReturnNotReady;
+    if (!streaming || !hda || !memoryDecoded() || !inD0()) return kIOReturnNotReady;
     uint32_t d = r32(VS_DPIB_BASE + VS_DPIB_STRIDE * capInIndex);
     *hostTime = mach_absolute_time();
     if (d == 0xFFFFFFFF) return kIOReturnNoDevice;
@@ -291,7 +329,8 @@ IOReturn TGLDmic::readPosition(uint64_t *dpibBytes, uint64_t *hostTime, uint64_t
 }
 
 IOMemoryDescriptor *TGLDmic::ringMemory() {
-    if (gate) gate->runAction(gatedEnsureBuffers);
+    if (!serviceMode || (platformFamily == kPlatformAlderLake && !adlService)) return nullptr;
+    if (!gate || gate->runAction(gatedEnsureBuffers) != kIOReturnSuccess) return nullptr;
     if (!ringBuf.mem) return nullptr;
     ringBuf.mem->retain();
     return ringBuf.mem;
@@ -389,4 +428,214 @@ bool TGLDmic::captureTest() {
     if (!serviceMode) releaseCaptureBuffers();
     LOG("cap: done: %s", captureResult);
     return ok;
+}
+
+// Native Acer validation path. No HAL service or raw audio in IORegistry on this RC.
+bool TGLDmic::captureAcer() {
+    if (!adlCapture || !dspAlive() || !hda || !bar0 || !ppOffset) return false;
+    captureState = 0; capBytes = 0;
+    bzero(chPeak, sizeof(chPeak)); bzero(chMeanAbs, sizeof(chMeanAbs));
+    uint32_t idx = UINT32_MAX;
+    for (uint32_t n = numIn; n > 0; --n) {
+        uint32_t candidate = n - 1;
+        if (VS_DPIB_BASE + VS_DPIB_STRIDE * candidate + 4 > bar0->getLength()) continue;
+        if (Enhanced::idleStream(r32(sdOffset(candidate)), r32(ppOffset + HDA::PP_PPCTL), everRunning, candidate)) {
+            bool tagUsed = false;
+            for (uint32_t j=0; j<numIn; ++j)
+                if (j != candidate && ((r32(sdOffset(j)) >> HDA::SD_CTL_TAG_SHIFT) & 15u) == n) tagUsed = true;
+            if (!tagUsed) { idx = candidate; capStreamTag = n; break; }
+        }
+    }
+    if (idx == UINT32_MAX) { capFail("no idle capture descriptor", 0); return false; }
+    capInIndex = idx;
+    const uint32_t sd = sdOffset(idx), dpib = VS_DPIB_BASE + VS_DPIB_STRIDE * idx;
+    if (!ensureCaptureBuffers()) { capFail("capture DMA alloc", 0); return false; }
+    if (!memoryDecoded() || !inD0() ||
+        !Enhanced::idleStream(r32(sd), r32(ppOffset + HDA::PP_PPCTL), everRunning, idx)) {
+        releaseCaptureBuffers(); capFail("capture descriptor changed", idx); return false;
+    }
+    const uint32_t savedSpb = spbOffset ? r32(spbOffset + SPB_SPBFCCTL) : 0;
+    captureOwned = true;
+    bool complete = false, started = false, ok = false;
+    uint64_t sums[2] {}, frames = 0;
+    do {
+        bzero(ringBuf.virt, ringBuf.size); ringBuf.sync();
+        bzero(ptBuf.virt, ptBuf.size);
+        if (!prepareCaptureStream(idx, capStreamTag)) break;
+        if (!replay(AcerDmic::setup, COUNT(AcerDmic::setup), "acer-setup")) break;
+        complete = true;
+        w32(sd, r32(sd) | HDA::SD_CTL_RUN);
+        if (!pollHda(sd, HDA::SD_CTL_RUN, HDA::SD_CTL_RUN, 5000)) { capFail("capture RUN", idx); break; }
+        if (!replay(AcerDmic::start, COUNT(AcerDmic::start), "acer-start")) break;
+        started = true;
+        LOG("acer: capturing 8 seconds, speak near microphone; metrics only");
+        uint32_t raw = r32(dpib);
+        if (raw == UINT32_MAX) { capFail("DPIB unavailable", raw); break; }
+        uint32_t prev = (raw % RING_BYTES) & ~7u;
+        uint32_t idle=0;
+        for (uint32_t i=0; i<800; ++i) {
+            IOSleep(10);
+            if (!memoryDecoded() || !inD0()) { capFail("power lost", idx); break; }
+            raw=r32(dpib);
+            if (raw == UINT32_MAX) { capFail("DPIB unavailable", raw); break; }
+            uint32_t pos=(raw % RING_BYTES) & ~7u;
+            uint32_t available=(pos+RING_BYTES-prev)%RING_BYTES;
+            if (!available) { if (++idle>=100) { capFail("DMA stalled", pos); break; } continue; }
+            idle=0;
+            ringBuf.invalidate();
+            for (uint32_t off=0; off<available; off+=8) {
+                const int32_t *v=reinterpret_cast<const int32_t *>(ringBuf.virt+(prev+off)%RING_BYTES);
+                for(uint32_t c=0;c<2;++c) {
+                    int64_t x=v[c]; uint32_t a=(uint32_t)(x<0?-x:x);
+                    if(a>chPeak[c]) chPeak[c]=a;
+                    sums[c]+=a;
+                }
+                ++frames;
+            }
+            prev=pos; capBytes+=available;
+        }
+        if (captureState==2) break;
+        if (frames < 48000 || (!sums[0] && !sums[1])) { capFail("insufficient PCM signal", (uint32_t)frames); break; }
+        for(uint32_t c=0;c<2;++c) chMeanAbs[c]=(uint32_t)(sums[c]/frames);
+        ok=true;
+    } while(false);
+    if (!memoryDecoded() || !inD0()) {
+        captureQuarantined=true; capFail("power lost; DMA retained", idx); return false;
+    }
+    if (started) replay(AcerDmic::stop, 1, "acer-stop");
+    if (!streamStopReset(sd)) {
+        captureQuarantined=true; capFail("DMA stop/reset failed; buffers retained", idx); return false;
+    }
+    if (complete) {
+        replay(AcerDmic::stop+1, 1, "acer-free");
+        replay(AcerDmic::teardown, COUNT(AcerDmic::teardown), "acer-teardown");
+    }
+    w32(sd+HDA::SD_BDPL,0); w32(sd+HDA::SD_BDPU,0);
+    w32(sd,r32(sd)&~SD_TAG_MASK);
+    w32(ppOffset+HDA::PP_PPCTL,r32(ppOffset+HDA::PP_PPCTL)&~(1u<<idx));
+    if (spbOffset) {
+        uint32_t v=r32(spbOffset+SPB_SPBFCCTL);
+        w32(spbOffset+SPB_SPBFCCTL,(v&~(1u<<idx))|(savedSpb&(1u<<idx)));
+    }
+    captureOwned=false;
+    releaseCaptureBuffers();
+    if (ok && captureState!=2) {
+        captureState=1;
+        snprintf(captureResult,sizeof(captureResult),"OK %llu stereo frames",(unsigned long long)frames);
+        LOG("acer: %s, peak %u/%u, mean abs %u/%u",captureResult,chPeak[0],chPeak[1],chMeanAbs[0],chMeanAbs[1]);
+        return true;
+    }
+    return false;
+}
+
+ 
+// RC2: reuse the hardware-proven RC1 IPC sequence, retain the mapped ring across sessions.
+bool TGLDmic::startAcerService() {
+    if (streaming) return true;
+    if (!adlService || !adlDspOwned || !dspAlive() || !memoryDecoded() || !inD0() ||
+        !hda || !bar0 || !ppOffset || captureQuarantined || loaderQuarantined) return false;
+    uint32_t idx = UINT32_MAX;
+    for (uint32_t n=numIn; n>0; --n) {
+        uint32_t candidate=n-1;
+        if (VS_DPIB_BASE+VS_DPIB_STRIDE*candidate+4>bar0->getLength()) continue;
+        if (!Enhanced::idleStream(r32(sdOffset(candidate)),r32(ppOffset+HDA::PP_PPCTL),everRunning,candidate)) continue;
+        bool tagUsed=false;
+        for (uint32_t j=0;j<numIn;++j)
+            if (j!=candidate && ((r32(sdOffset(j))>>HDA::SD_CTL_TAG_SHIFT)&15u)==n) tagUsed=true;
+        if (!tagUsed) { idx=candidate; capStreamTag=n; break; }
+    }
+    if (idx==UINT32_MAX) { capFail("no idle capture descriptor",0); return false; }
+    if (!ensureCaptureBuffers()) { capFail("capture DMA alloc",0); return false; }
+    const uint32_t sd=sdOffset(idx);
+    if (!memoryDecoded() || !inD0() || !Enhanced::idleStream(r32(sd),r32(ppOffset+HDA::PP_PPCTL),everRunning,idx)) {
+        capFail("capture descriptor changed",idx); return false;
+    }
+    capInIndex=idx; captureState=0;
+    adlSavedSpb=spbOffset?r32(spbOffset+SPB_SPBFCCTL):0;
+    bzero(ringBuf.virt,ringBuf.size); ringBuf.sync(); bzero(ptBuf.virt,ptBuf.size);
+    captureOwned=true;
+    if (!prepareCaptureStream(idx,capStreamTag)) return false;
+    if (!replay(AcerDmic::setup,COUNT(AcerDmic::setup),"acer-service-setup")) return false;
+    setupDone=true;
+    w32(sd,r32(sd)|HDA::SD_CTL_RUN);
+    if (!pollHda(sd,HDA::SD_CTL_RUN,HDA::SD_CTL_RUN,5000)) { capFail("capture RUN",idx); return false; }
+    if (!replay(AcerDmic::start,COUNT(AcerDmic::start),"acer-service-start")) return false;
+    triggered=true;
+    // Require actual DMA progress before publishing streaming.
+    uint32_t dpib=VS_DPIB_BASE+VS_DPIB_STRIDE*idx, initial=r32(dpib);
+    bool moved=false;
+    for (uint32_t i=0;i<100 && initial!=UINT32_MAX;++i) {
+        IOSleep(2);
+        if (!memoryDecoded() || !inD0()) break;
+        uint32_t now=r32(dpib);
+        if (now==UINT32_MAX) break;
+        if (now!=initial) { moved=true; break; }
+    }
+    if (!moved) { capFail("DMA did not start",idx); return false; }
+    generation++; streaming=true; captureState=1;
+    snprintf(captureResult,sizeof(captureResult),"OK continuous stereo DMA");
+    LOG("acer: continuous capture started, stream %u tag %u",idx,capStreamTag);
+    return true;
+}
+
+bool TGLDmic::stopAcerService() {
+    streaming=false;
+    if (!captureOwned) return !captureQuarantined;
+    const uint32_t idx=capInIndex, sd=sdOffset(idx);
+    if (!memoryDecoded() || !inD0() || !(r32(HDA::GCTL)&1) || r32(sd)==UINT32_MAX) {
+        captureQuarantined=true; capFail("HDA unavailable; DMA retained",idx); return false;
+    }
+    if (triggered && dspAlive()) replay(AcerDmic::stop,1,"acer-service-stop");
+    if (!streamStopReset(sd)) {
+        captureQuarantined=true; capFail("DMA stop failed; reboot required",idx); return false;
+    }
+    if (setupDone && dspAlive()) {
+        replay(AcerDmic::stop+1,1,"acer-service-free");
+        replay(AcerDmic::teardown,COUNT(AcerDmic::teardown),"acer-service-teardown");
+    }
+    w32(sd+HDA::SD_BDPL,0); w32(sd+HDA::SD_BDPU,0);
+    w32(sd,r32(sd)&~SD_TAG_MASK);
+    w32(ppOffset+HDA::PP_PPCTL,r32(ppOffset+HDA::PP_PPCTL)&~(1u<<idx));
+    if (spbOffset) {
+        uint32_t v=r32(spbOffset+SPB_SPBFCCTL);
+        w32(spbOffset+SPB_SPBFCCTL,(v&~(1u<<idx))|(adlSavedSpb&(1u<<idx)));
+    }
+    captureOwned=setupDone=triggered=false;
+    return true;
+}
+
+void TGLDmic::finishAcerService() {
+    if (captureQuarantined || loaderQuarantined) return;
+    if (!stopAcerService()) return;
+    if (adlDspOwned) {
+        if (!memoryDecoded() || !inD0() || !dspAlive()) {
+            captureQuarantined=true; capFail("DSP ownership lost; reboot required",0); return;
+        }
+        corePowerDown();
+        if (!pollDsp(DSP::ADSPCS,1u<<24,0,50000)) {
+            captureQuarantined=true; capFail("DSP power down failed",0); return;
+        }
+        gating(true);
+        adlDspOwned=false;
+    }
+    if (ringBuf.virt) { bzero(ringBuf.virt,ringBuf.size); ringBuf.sync(); }
+    keepRunning=false; bootState=0; releasePower();
+}
+
+IOReturn TGLDmic::gatedPosition(OSObject *o, void *p, void *h, void *g, void *) {
+    auto self=OSDynamicCast(TGLDmic,o);
+    if (!self || !p || !h || !g || !self->streaming || !self->dspAlive() ||
+        !self->captureOwned || self->captureQuarantined) return kIOReturnNotReady;
+    uint32_t sd=self->sdOffset(self->capInIndex);
+    uint32_t ctl=self->r32(sd);
+    if (ctl==UINT32_MAX || !(ctl&HDA::SD_CTL_RUN) ||
+        ((ctl>>HDA::SD_CTL_TAG_SHIFT)&15u)!=self->capStreamTag ||
+        !(self->r32(self->ppOffset+HDA::PP_PPCTL)&(1u<<self->capInIndex))) return kIOReturnNotReady;
+    uint32_t d=self->r32(VS_DPIB_BASE+VS_DPIB_STRIDE*self->capInIndex);
+    if(d==UINT32_MAX) return kIOReturnNoDevice;
+    self->ringBuf.invalidate();
+    *static_cast<uint64_t*>(p)=(d%RING_BYTES)&~7u;
+    *static_cast<uint64_t*>(h)=mach_absolute_time();
+    *static_cast<uint64_t*>(g)=self->generation;
+    return kIOReturnSuccess;
 }

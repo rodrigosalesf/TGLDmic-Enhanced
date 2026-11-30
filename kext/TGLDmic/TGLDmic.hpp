@@ -21,6 +21,7 @@ public:
         kPlatformUnknown   = 0,
         kPlatformTigerLake  = 1, // Intel Tiger Lake LP/H (cAVS 2.5)
         kPlatformCometLake  = 2, // Intel Comet Lake / Cannon Lake / Coffee Lake (cAVS 1.8)
+        kPlatformAlderLake  = 3, // ADL-P candidate; PCI-only observer until firmware/topology validation
     };
 
     // ---- Phase 4 service API (called by TGLDmicUserClient; all serialized on the work loop) ----
@@ -50,6 +51,19 @@ private:
 
     PlatformFamily platformFamily {kPlatformUnknown};
     uint32_t pciId {0};
+    bool adlBootOnly {false}; // explicit experimental ROM test, never a capture profile
+    bool loaderQuarantined {false};
+    bool adlCapture {false};
+    bool adlService {false};
+    bool adlDspOwned {false};
+    uint32_t adlSavedSpb {0};
+    bool startAcerService();
+    bool stopAcerService();
+    void finishAcerService();
+    static IOReturn gatedPosition(OSObject *, void *, void *, void *, void *);
+    bool captureOwned {false};
+    bool captureQuarantined {false};
+    bool captureAcer();
 
     uint32_t numIn {0}, numOut {0}, numBidi {0};
     uint32_t ppOffset {0}, mlOffset {0}, spbOffset {0}, drsmOffset {0};
@@ -100,7 +114,7 @@ private:
     bool regSnapTaken {false};
     void snapshotRegs();
     bool prepareLoaderStream(uint32_t globalIndex, uint32_t tag, size_t fwBytes);
-    void releaseLoaderStream(uint32_t globalIndex);
+    bool releaseLoaderStream(uint32_t globalIndex);
     void gating(bool enable);
     uint32_t targetCoreMask() const;
     bool corePowerUp();

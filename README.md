@@ -1,101 +1,80 @@
-<p align="center">
-  <img src="assets/tgldmic-icon-256.png" width="200" alt="TGLDmic logo">
-</p>
+# TGLDmic-Enhanced — Acer Aspire 5 Intel SST Digital Microphone for macOS
 
-<h1 align="center">TGLDmic</h1>
+**Alder Lake Hackintosh internal microphone fix · Acer Aspire 5 A515-57 · Intel Smart Sound Technology (SST) · Realtek ALC256 · macOS Tahoe**
 
-<p align="center"><a href="https://hits.sh/github.com/labrouss/TGLDmic/"><img src="https://hits.sh/github.com/labrouss/TGLDmic.svg?view=today-total&style=flat-square&label=visits" alt="visits"></a></p>
+[Download final release v1.0.0](https://github.com/rodrigosalesf/TGLDmic-Enhanced/releases/tag/v1.0.0) | [Português (Brasil)](README.pt-BR.md) | [Installation](docs/INSTALL-ACER.md) | [Changelog](CHANGELOG.md)
 
-<p align="center"><b>Tiger Lake & Comet Lake microphone driver for macOS</b><br>
-Internal digital microphones (DMIC) of Intel Tiger Lake and Comet Lake / Cannon Lake laptops (including ThinkPad X1 Carbon Gen 7) via the Intel Smart Sound DSP (SOF)</p>
+TGLDmic-Enhanced is an unofficial open-source kernel extension and CoreAudio HAL plug-in for the internal digital microphone (DMIC) on the Acer Aspire 5 A515-57 with Intel Alder Lake-H. It addresses the common Hackintosh problem where AppleALC enables speakers but the built-in microphone is missing, silent or cannot be used by Siri and Dictation. The microphone array is connected to the Intel Smart Sound DSP rather than directly to the Realtek HDA codec. The driver boots Intel-signed Sound Open Firmware (SOF) and exposes its PCM capture as a standard macOS input.
 
-> [!NOTE]
-> **This fork is adapted for Comet Lake (CML) ThinkPad X1 Carbon Gen 7 (X1C7) from [labrouss/TGLDmic](https://github.com/labrouss/TGLDmic).** It introduces cAVS 1.8 platform support, dynamic core power gating, dual embedded Intel production SOF v2.2 firmware (`sof-cml.ri` & `sof-tgl.ri`), dynamic input stream allocation, and 4-channel microphone routing modes.
+## Validated hardware and software
 
-> Unofficial community project. Not affiliated with or endorsed by Intel, Apple or any laptop vendor.
-
-On modern Intel laptops (Tiger Lake, Comet Lake, Whiskey Lake, etc.) the built-in digital microphones are not wired to the HDA codec but to the
-Smart Sound DSP (cAVS), so AppleALC cannot make them work and hackintoshes end up without an internal mic.
-TGLDmic boots Intel's signed SOF firmware on that DSP and exposes the mics to macOS as a normal input device,
-**Internal Microphone (TGLDmic)**. It runs next to AppleHDA/AppleALC, which keep speakers and headset.
-
-## Features
-- Standard Core Audio input device: shows up in System Settings and any recording app (tested: Voice Memos, QuickTime)
-- Stereo 48 kHz, input gain 0–36 dB via the macOS input volume slider
-- DSP is powered only while something records (~120 ms start-up)
-- Repeated recording sessions; coexists with AppleHDA/AppleALC
-- Installer package for the Core Audio plug-in that checks the kext version first
-- Dual architecture support: Intel cAVS 2.5 (Tiger Lake) & cAVS 1.8 (Comet Lake / Cannon Lake / Coffee Lake)
-
-## Compatibility
-| | |
+| Item | Validated configuration |
 |---|---|
-| Supported (Comet Lake / CFL) | Intel Smart Sound DSP `8086:02C8`: Comet Lake **LP** (10th-gen Core, e.g. **Lenovo ThinkPad X1 Carbon Gen 7** i7-10710U / i5-10210U)<br>Intel Smart Sound DSP `8086:9DC8`: Cannon Lake / Whiskey Lake **LP** (e.g. ThinkPad X1 Carbon Gen 7 i7-8565U)<br>Intel Smart Sound DSP `8086:06C8`, `8086:A348`: Comet Lake-H, Coffee Lake-H |
-| Supported (Tiger Lake) | Intel Smart Sound DSP `8086:A0C8`: Tiger Lake **LP** (11th-gen Core, UP3/UP4)<br>Intel Smart Sound DSP `8086:43C8`: Tiger Lake **H** |
-| Tested hardware | **Lenovo ThinkPad X1 Carbon Gen 7** (Comet Lake i7-10710U, 4 PDM mics, ALC285)<br>**HP EliteBook 840 G8** (Tiger Lake i5-1135G7, 4 PDM mics, ALC285) |
-| macOS | Ventura, Sonoma, Sequoia, Tahoe tested / supported |
-| Audio driver | Works next to **AppleALC/AppleHDA** or **HDAUniversal** (speakers and headset stay with them) |
+| Laptop | Acer Aspire 5 A515-57 |
+| CPU | Intel Core i5-12450H (12th Gen Alder Lake-H) |
+| Intel SST PCI | 8086:51C8 |
+| PCI subsystem | 1025:1616 (Acer) |
+| HDA codec | Realtek ALC256 (10EC:0256) |
+| HDA configuration | AppleALC 1.9.9, layout-id 56, SimpleHDA 1.0.2 |
+| macOS | Tahoe 26.7.3, build 25G342, x86_64 |
+| Bootloader | OpenCore |
+| Graphics coexistence | WhateverXe Enhanced 0.8.6 loaded during tests |
+| DSP | Intel cAVS 2.5, SOF 2.2.0-57864, IPC3 ABI 3.22.1 |
+| Input | 2 channels, 48 kHz, S32_LE DMA; Float32 stereo CoreAudio |
+| Release | v1.0.0 bundle: kext 0.5.2, HAL 0.5.3 |
 
-> **Device-id spoof:** OpenCore configs usually spoof the audio controller as `34C8` or `9DC8` for AppleALC.
-> TGLDmic matches those spoof IDs too, detects the underlying hardware platform family, and boots the matching Intel-signed SOF firmware (`sof-cml.ri` for Comet Lake or `sof-tgl.ri` for Tiger Lake).
+**Exact hardware match required for Alder Lake.** Other Acer Aspire 5 models, other ALC256 laptops, Raptor Lake, Alder Lake-P/U/N and other macOS versions are not certified by this release. Original Tiger Lake / Comet Lake code is retained but not revalidated by this project.
+
+## What works on the reference laptop
+
+- Internal microphone recognized as Built-in / Internal Microphone (TGLDmic), native input source `imic`.
+- Real voice recording and playback, clean audio by user evaluation.
+- Input level meter, software volume and mute.
+- Siri when activated manually, and macOS Dictation.
+- Internal speakers alongside microphone capture, including observed concurrent HDA output activity.
+- On-demand DSP boot, repeated capture sessions and clean DSP power-down.
+- Native 48 kHz stereo profile derived from the reference laptop's Linux SOF IPC3 evidence (not the HP four-channel profile).
+
+## Known limitations — read before installing
+
+- 3.5 mm headphone jack exhibited crackle / did not work correctly in RC2; not investigated or fixed. This is a microphone driver, not an ALC256 headphone fix.
+- Hands-free “Hey Siri” setting was absent on the reference Hackintosh; manual Siri works. Wake-word activation is not supported or promised.
+- Sleep/wake, long-duration recording, all apps and other hardware were not validated. No guarantee of exclusive HDA descriptor ownership; a kernel driver shares the audio controller with existing drivers. Use a backup bootable EFI; do not unload the kext live.
+- HAL is ad-hoc signed, not Apple-notarized. This project does not require additional changes to SIP/TCC/AMFI in the validated configuration. Do not disable protections merely to force installation.
+- No automatic system microphone selection or background recording. macOS permissions still apply.
 
 ## Install
-Download both files from [Releases](../../releases):
 
-| File | What |
-|---|---|
-| `TGLDmic-<version>-kext.zip` | `TGLDmic.kext` for OpenCore + test tools |
-| `TGLDmic-<version>.pkg` | Installer for the Core Audio plug-in |
+Download **TGLDmic-Enhanced-v1.0.0-Acer.zip** from [Releases](https://github.com/rodrigosalesf/TGLDmic-Enhanced/releases). Extract it. Verify the checksum and follow [the full guide](docs/INSTALL-ACER.md).
 
-1. Add `TGLDmic.kext` to `EFI/OC/Kexts` and to `Kernel > Add` in `config.plist`, **after AppleALC**.
-2. Add `-tgldmic` to `boot-args` and reboot.
-3. Run `TGLDmic-<version>.pkg`. It checks that the matching kext is loaded before installing.
-4. Pick **Internal Microphone (TGLDmic)** under **System Settings → Sound → Input**.
+1. Back up your working EFI; use a bootable test EFI first.
+2. Add the bundled `TGLDmic.kext` to `EFI/OC/Kexts` and enable it in OpenCore `Kernel > Add` after AppleALC (normal OC Snapshot). Do not replace your audio or graphics kexts.
+3. Add `-tgldmicadlsvc` to existing boot-args. Remove conflicting TGLDmic diagnostic flags such as `-tgldmicadlcap`, `-tgldmicadlboot` and `-tgldmicoff`. Reboot; allow at least 30 seconds for observation.
+4. From the extracted directory run `bash install.sh` to install the CoreAudio HAL. It verifies the loaded kernel service and package checksums, and backs up an existing HAL before replacement.
+5. In System Settings > Sound > Input choose **Internal Microphone (TGLDmic)**. Grant microphone access to apps normally.
 
-Full steps, troubleshooting and removal: [docs/INSTALL.md](docs/INSTALL.md).
+Remove via `bash uninstall.sh`, then boot your original EFI (or remove/disable TGLDmic and its boot argument). `-tgldmicoff` is the emergency disable flag. Keep an EFI backup; no live kext unload.
 
 ## How it works
+
+PDM microphones → Intel SST DSP (SOF IPC3) → HDA DMA ring → TGLDmic.kext → read-only IOUserClient → TGLDmic.driver → CoreAudio apps.
+
+The Acer profile uses two channels, 8-byte frames, a 65,536-byte ring and 16,384-byte periods. The kernel restricts the Acer service to root or the dedicated CoreAudio user; the HAL preserves normal app permission flow. The input-source selector advertises `imic` via public CoreAudio APIs. No Apple identity spoof or proprietary Windows driver binary is distributed.
+
+## Build / development
+
+On Intel macOS with Xcode CLI tools and MacKernelSDK:
+```sh
+python3 tools/verify-adl-firmware.py /tmp/sof-adl.ri --fetch
+make -C kext SDK=/path/to/MacKernelSDK FW_ADL=/tmp/sof-adl.ri
+make -C hal
 ```
- Apps ─▶ Core Audio ─▶ TGLDmic.driver (HAL plug-in) ─▶ TGLDmic.kext ─▶ Smart Sound DSP (SOF) ─▶ PDM mics
-                         ring buffer + timestamps      boots firmware,      capture pipeline
-                                                       sets up DMA          DMIC0 → PCM
-```
-The kext loads the Intel-signed SOF firmware into the DSP, replays the IPC messages Linux uses to
-build the DMIC capture pipeline, and streams the audio into a ring buffer by DMA. The HAL plug-in
-maps that ring and presents it to Core Audio. Details: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+See [architecture](docs/ARCHITECTURE.md), [RC1](docs/ACER-RC1.md), [RC2](docs/ACER-RC2.md), [RC3](docs/ACER-RC3.md). The final bundle preserves the physically validated RC2 kernel and RC3 HAL source. Build and host checks do not replace hardware validation.
 
-## Your laptop is not working?
-The pipeline setup is recorded from the reference machine. If the mic stays silent on your laptop:
-1. Boot an Ubuntu live USB and run `sudo bash linux/capture-sof-dmic.sh`. It records no audio into the tarball.
-2. Open an issue with the tarball and `ioreg -l -w0 -c TGLDmic` from macOS.
+## Troubleshooting / search keywords
 
-Debug boot args and test procedures: [docs/TESTING.md](docs/TESTING.md).
+Acer Aspire 5 A515-57 microphone not working macOS; Acer Aspire 5 Hackintosh microphone fix; ALC256 internal mic not detected; Intel SST microphone macOS Tahoe; Intel Smart Sound Technology digital microphone; Alder Lake DMIC macOS; 8086:51C8 1025:1616; AppleALC layout-id 56 no microphone; SimpleHDA internal mic; CoreAudio HAL; SOF IPC3; Siri microphone Hackintosh; macOS Dictation; OpenCore laptop microphone; i5-12450H microphone; microfone interno Acer Aspire 5 Hackintosh; microfone ALC256 não funciona macOS.
 
-## Building
-GitHub Actions builds both files on every push, and attaches them to a Release for `v*` tags.
-Locally on macOS with Xcode command-line tools and [MacKernelSDK](https://github.com/acidanthera/MacKernelSDK):
+## Credits and licensing
 
-    make -C kext SDK=/path/to/MacKernelSDK
-    make -C hal
-
-`tools/set-version.sh X.Y.Z` sets the version in every place.
-
-| Path | What |
-|---|---|
-| `kext/` | Kernel driver `TGLDmic.kext` |
-| `hal/` | Core Audio plug-in `TGLDmic.driver`, `tgldmic-probe` |
-| `pkg/` | Installer package sources |
-| `firmware/` | Intel-signed SOF firmware embedded in the kext |
-| `linux/` | Capture tool and IPC extractor |
-| `captures/` | Reference captures (logs, NHLT, topology; no audio) |
-| `tools/` | Build and diagnostic helpers |
-| `docs/` | Install, testing, architecture |
-
-## Credits
-- [labrouss](https://github.com/labrouss) - for the original TGLDmic
-- [Sound Open Firmware](https://github.com/thesofproject) — the DSP firmware and the Linux driver this work is based on
-- [acidanthera](https://github.com/acidanthera) — MacKernelSDK, OpenCore, AppleALC
-
-## Licence
-TGLDmic is BSD-3-Clause ([LICENSE](LICENSE)). The embedded SOF firmware is Intel's, redistributed
-unmodified under [firmware/LICENCE.Intel](firmware/LICENCE.Intel).
+Enhanced development: [rodrigosalesf](https://github.com/rodrigosalesf). Original [TGLDmic by labrouss](https://github.com/labrouss/TGLDmic) and contributors; [Sound Open Firmware](https://github.com/thesofproject), Intel, Linux SOF; [Acidanthera](https://github.com/acidanthera) (MacKernelSDK, OpenCore, AppleALC); [LatSOFAudio](https://github.com/shubhambanekar/LatSOFAudio) and acp6x-pdm-macos for CoreAudio selector research. Original BSD-3-Clause [LICENSE](LICENSE) retained. Intel SOF binaries remain under their separate Intel license; distribution includes applicable license texts. Unofficial project, not affiliated with Apple, Intel, Acer or Realtek.
