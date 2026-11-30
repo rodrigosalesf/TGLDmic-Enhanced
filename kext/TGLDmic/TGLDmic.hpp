@@ -53,6 +53,10 @@ private:
     uint32_t pciId {0};
     bool adlBootOnly {false}; // explicit experimental ROM test, never a capture profile
     bool loaderQuarantined {false};
+    bool adlCapture {false};
+    bool captureOwned {false};
+    bool captureQuarantined {false};
+    bool captureAcer();
 
     uint32_t numIn {0}, numOut {0}, numBidi {0};
     uint32_t ppOffset {0}, mlOffset {0}, spbOffset {0}, drsmOffset {0};

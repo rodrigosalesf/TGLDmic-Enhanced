@@ -32,7 +32,7 @@ class ObserverContract(unittest.TestCase):
         self.assertIn('setProperty("FirmwareBootAllowed", adlBootOnly)', observer)
         self.assertIn("if (!adlBootOnly)", observer)
         self.assertIn("return true;", observer)
-        self.assertIn('setProperty("ADLCaptureAllowed", false)', observer)
+        self.assertIn('setProperty("ADLCaptureAllowed", adlCapture)', observer)
         for forbidden in ("mapDeviceMemory", "configWrite", "bootDsp(", "joinPowerParent(", "registerService("):
             self.assertNotIn(forbidden, observer)
 

@@ -7,6 +7,7 @@
 #include "TGLDmic.hpp"
 #include "Regs.hpp"
 #include "EnhancedChecks.hpp"
+#include "AcerDmicProfile.hpp"
 #include <IOKit/IOLib.h>
 
 extern "C" const unsigned char kSofTglRi[];
@@ -422,7 +423,13 @@ bool TGLDmic::bootDsp() {
         LOG("boot: DSP message 0x%08x, mailbox hdr size %u cmd 0x%08x", msg, hdr0, hdr1);
         dw32(DSP::HIPCTDR, d32(DSP::HIPCTDR) | DSP::IPC_BUSY);              // W1C: accept
         dw32(DSP::HIPCTDA, d32(DSP::HIPCTDA) | DSP::IPC_DONE);              // done
-        if (msg != DSP::FW_READY || (adl && (hdr0 < 8 || hdr0 > 4096 || hdr1 != DSP::FW_READY))) { fail("unexpected first DSP message", msg); break; }
+        if (adl) {
+            // sof_ipc_fw_ready.version.abi_version at byte 64 (Linux include/sound/sof/info.h).
+            uint32_t abi = hdr0 >= 68 ? d32(DSP::MBOX_UP + 64) : 0;
+            setProperty("FirmwareABI", abi, 32);
+            if (abi != AcerDmic::firmwareAbi) { fail("FW_READY ABI mismatch", abi); break; }
+        }
+        if (msg != DSP::FW_READY || (adl && (hdr0 < 68 || hdr0 > 4096 || hdr1 != DSP::FW_READY))) { fail("unexpected first DSP message", msg); break; }
         ok = true;
     } while (false);
 
@@ -442,7 +449,10 @@ bool TGLDmic::bootDsp() {
         snprintf(bootResult, sizeof(bootResult), "OK FW_READY");
         bootState = 1;
         LOG("boot: SUCCESS - SOF firmware running (FW_READY)");
-        if (captureRequested) captureTest();
+        if (captureRequested) {
+            if (adl) captureAcer(); else captureTest();
+        }
+        if (captureQuarantined) { fail("capture DMA quarantined; reboot required", 0); return false; }
         if (!keepRunning) corePowerDown();
     } else {
         corePowerDown();

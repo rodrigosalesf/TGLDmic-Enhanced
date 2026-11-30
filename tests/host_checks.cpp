@@ -1,5 +1,6 @@
 #include "EnhancedChecks.hpp"
 #include "IpcReplay.hpp"
+#include "AcerDmicProfile.hpp"
 #include <cassert>
 using namespace Enhanced;
 int main() {
@@ -37,6 +38,15 @@ int main() {
         assert(ipcRequest(msg.words, msg.data[0]));
         assert(msg.cmd == msg.data[1]);
     };
+    for (auto &m : AcerDmic::setup) check(m);
+    for (auto &m : AcerDmic::start) check(m);
+    for (auto &m : AcerDmic::stop) check(m);
+    for (auto &m : AcerDmic::teardown) check(m);
+    assert(AcerDmic::msg19[kPcmParamPhy] == 0);
+    assert(AcerDmic::msg19[kPcmParamTagCh] == 0x00020001);
+    assert(AcerDmic::msg19[kPcmParamPeriod] == 16384);
+    assert(AcerDmic::msg19[17] == 48000);
+    assert(AcerDmic::hdaFormat == 0x41);
     for (auto &m : kIpc_setup) check(m);
     for (auto &m : kIpc_start) check(m);
     for (auto &m : kIpc_stop) check(m);

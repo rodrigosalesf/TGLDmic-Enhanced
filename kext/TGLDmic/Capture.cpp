@@ -4,6 +4,7 @@
 #include "TGLDmic.hpp"
 #include "Regs.hpp"
 #include "IpcReplay.hpp"
+#include "AcerDmicProfile.hpp"
 #include "EnhancedChecks.hpp"
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
@@ -80,7 +81,7 @@ bool TGLDmic::replay(const IpcMsg *list, uint32_t count, const char *phase) {
             buf[kPcmParamPhy] = (uint32_t)ptBuf.iova;
             buf[kPcmParamPages] = PAGES;
             buf[kPcmParamSize] = RING_BYTES;
-            buf[kPcmParamTagCh] = (4u << 16) | capStreamTag;
+            buf[kPcmParamTagCh] = ((adlCapture ? AcerDmic::channels : 4u) << 16) | capStreamTag;
             buf[kPcmParamPeriod] = PERIOD_BYTES;
         }
         if (!ipcSend(buf, m.words, reply, 5)) {
@@ -125,7 +126,7 @@ bool TGLDmic::prepareCaptureStream(uint32_t idx, uint32_t tag) {
     w32(sd + HDA::SD_BDPL, 0); w32(sd + HDA::SD_BDPU, 0);
     w32(sd, (r32(sd) & ~SD_TAG_MASK) | (tag << HDA::SD_CTL_TAG_SHIFT));
     w32(sd + HDA::SD_CBL, RING_BYTES);
-    w16(sd + HDA::SD_FMT, FMT_48K_32BIT_4CH);
+    w16(sd + HDA::SD_FMT, adlCapture ? AcerDmic::hdaFormat : FMT_48K_32BIT_4CH);
     w16(sd + HDA::SD_LVI, RING_BYTES / PERIOD_BYTES - 1);
     w32(sd + HDA::SD_BDPL, (uint32_t)capBdl.iova);
     w32(sd + HDA::SD_BDPU, (uint32_t)(capBdl.iova >> 32));
@@ -167,7 +168,7 @@ bool TGLDmic::dspAlive(bool logReason) {
 
 // Host stream prepare + IPC setup + host DMA run + IPC trigger start (hda_dsp_pcm_hw_params/trigger order)
 bool TGLDmic::pipelineStart() {
-    if (platformFamily == kPlatformAlderLake) { capFail("ADL capture profile not validated", 0); return false; }
+    if (platformFamily == kPlatformAlderLake) { capFail("ADL uses separate one-shot capture", 0); return false; }
     if (streaming) return true;
     const uint32_t idx = capInIndex, sd = sdOffset(idx);
     // Refuse only if the HDA driver itself is running this descriptor right now (RUN set while it is
@@ -411,4 +412,102 @@ bool TGLDmic::captureTest() {
     if (!serviceMode) releaseCaptureBuffers();
     LOG("cap: done: %s", captureResult);
     return ok;
+}
+
+// Native Acer validation path. No HAL service or raw audio in IORegistry on this RC.
+bool TGLDmic::captureAcer() {
+    if (!adlCapture || !dspAlive() || !hda || !bar0 || !ppOffset) return false;
+    captureState = 0; capBytes = 0;
+    bzero(chPeak, sizeof(chPeak)); bzero(chMeanAbs, sizeof(chMeanAbs));
+    uint32_t idx = UINT32_MAX;
+    for (uint32_t n = numIn; n > 0; --n) {
+        uint32_t candidate = n - 1;
+        if (VS_DPIB_BASE + VS_DPIB_STRIDE * candidate + 4 > bar0->getLength()) continue;
+        if (Enhanced::idleStream(r32(sdOffset(candidate)), r32(ppOffset + HDA::PP_PPCTL), everRunning, candidate)) {
+            bool tagUsed = false;
+            for (uint32_t j=0; j<numIn; ++j)
+                if (j != candidate && ((r32(sdOffset(j)) >> HDA::SD_CTL_TAG_SHIFT) & 15u) == n) tagUsed = true;
+            if (!tagUsed) { idx = candidate; capStreamTag = n; break; }
+        }
+    }
+    if (idx == UINT32_MAX) { capFail("no idle capture descriptor", 0); return false; }
+    capInIndex = idx;
+    const uint32_t sd = sdOffset(idx), dpib = VS_DPIB_BASE + VS_DPIB_STRIDE * idx;
+    if (!ensureCaptureBuffers()) { capFail("capture DMA alloc", 0); return false; }
+    if (!memoryDecoded() || !inD0() ||
+        !Enhanced::idleStream(r32(sd), r32(ppOffset + HDA::PP_PPCTL), everRunning, idx)) {
+        releaseCaptureBuffers(); capFail("capture descriptor changed", idx); return false;
+    }
+    const uint32_t savedSpb = spbOffset ? r32(spbOffset + SPB_SPBFCCTL) : 0;
+    captureOwned = true;
+    bool complete = false, started = false, ok = false;
+    uint64_t sums[2] {}, frames = 0;
+    do {
+        bzero(ringBuf.virt, ringBuf.size); ringBuf.sync();
+        bzero(ptBuf.virt, ptBuf.size);
+        if (!prepareCaptureStream(idx, capStreamTag)) break;
+        if (!replay(AcerDmic::setup, COUNT(AcerDmic::setup), "acer-setup")) break;
+        complete = true;
+        w32(sd, r32(sd) | HDA::SD_CTL_RUN);
+        if (!pollHda(sd, HDA::SD_CTL_RUN, HDA::SD_CTL_RUN, 5000)) { capFail("capture RUN", idx); break; }
+        if (!replay(AcerDmic::start, COUNT(AcerDmic::start), "acer-start")) break;
+        started = true;
+        LOG("acer: capturing 8 seconds, speak near microphone; metrics only");
+        uint32_t raw = r32(dpib);
+        if (raw == UINT32_MAX) { capFail("DPIB unavailable", raw); break; }
+        uint32_t prev = (raw % RING_BYTES) & ~7u;
+        uint32_t idle=0;
+        for (uint32_t i=0; i<800; ++i) {
+            IOSleep(10);
+            if (!memoryDecoded() || !inD0()) { capFail("power lost", idx); break; }
+            raw=r32(dpib);
+            if (raw == UINT32_MAX) { capFail("DPIB unavailable", raw); break; }
+            uint32_t pos=(raw % RING_BYTES) & ~7u;
+            uint32_t available=(pos+RING_BYTES-prev)%RING_BYTES;
+            if (!available) { if (++idle>=100) { capFail("DMA stalled", pos); break; } continue; }
+            idle=0;
+            ringBuf.invalidate();
+            for (uint32_t off=0; off<available; off+=8) {
+                const int32_t *v=reinterpret_cast<const int32_t *>(ringBuf.virt+(prev+off)%RING_BYTES);
+                for(uint32_t c=0;c<2;++c) {
+                    int64_t x=v[c]; uint32_t a=(uint32_t)(x<0?-x:x);
+                    if(a>chPeak[c]) chPeak[c]=a;
+                    sums[c]+=a;
+                }
+                ++frames;
+            }
+            prev=pos; capBytes+=available;
+        }
+        if (captureState==2) break;
+        if (frames < 48000 || (!sums[0] && !sums[1])) { capFail("insufficient PCM signal", (uint32_t)frames); break; }
+        for(uint32_t c=0;c<2;++c) chMeanAbs[c]=(uint32_t)(sums[c]/frames);
+        ok=true;
+    } while(false);
+    if (!memoryDecoded() || !inD0()) {
+        captureQuarantined=true; capFail("power lost; DMA retained", idx); return false;
+    }
+    if (started) replay(AcerDmic::stop, 1, "acer-stop");
+    if (!streamStopReset(sd)) {
+        captureQuarantined=true; capFail("DMA stop/reset failed; buffers retained", idx); return false;
+    }
+    if (complete) {
+        replay(AcerDmic::stop+1, 1, "acer-free");
+        replay(AcerDmic::teardown, COUNT(AcerDmic::teardown), "acer-teardown");
+    }
+    w32(sd+HDA::SD_BDPL,0); w32(sd+HDA::SD_BDPU,0);
+    w32(sd,r32(sd)&~SD_TAG_MASK);
+    w32(ppOffset+HDA::PP_PPCTL,r32(ppOffset+HDA::PP_PPCTL)&~(1u<<idx));
+    if (spbOffset) {
+        uint32_t v=r32(spbOffset+SPB_SPBFCCTL);
+        w32(spbOffset+SPB_SPBFCCTL,(v&~(1u<<idx))|(savedSpb&(1u<<idx)));
+    }
+    captureOwned=false;
+    releaseCaptureBuffers();
+    if (ok && captureState!=2) {
+        captureState=1;
+        snprintf(captureResult,sizeof(captureResult),"OK %llu stereo frames",(unsigned long long)frames);
+        LOG("acer: %s, peak %u/%u, mean abs %u/%u",captureResult,chPeak[0],chPeak[1],chMeanAbs[0],chMeanAbs[1]);
+        return true;
+    }
+    return false;
 }

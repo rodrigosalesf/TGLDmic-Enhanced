@@ -225,14 +225,16 @@ bool TGLDmic::start(IOService *provider) {
     if (platformFamily == kPlatformAlderLake) {
         // Runtime PCI match plus explicit opt-in; never enable the HP capture pipeline.
         adlBootOnly = Enhanced::adlBootCandidate(pciId, pci->configRead32(0x2C), kSofAdlRiSize,
-                                                bootArg("-tgldmicadlboot"));
+                                                bootArg("-tgldmicadlboot") || bootArg("-tgldmicadlcap"));
+        adlCapture = adlBootOnly && bootArg("-tgldmicadlcap");
         setProperty("PlatformFamily", platformName());
         setProperty("PciVendorDeviceId", pciId, 32);
         setProperty("PciSubsystemVendorDeviceId", pci->configRead32(0x2C), 32);
         setProperty("TGLDmicPhase", 1ULL, 32);
         setProperty("EnhancedObserverOnly", !adlBootOnly);
         setProperty("FirmwareBootAllowed", adlBootOnly);
-        setProperty("ADLCaptureAllowed", false);
+        setProperty("ADLCaptureAllowed", adlCapture);
+        setProperty("ADLProfile", "Acer A515-57 / IPC3 / 2ch 48k");
         setProperty("FirmwareCandidate", "sof-adl.ri");
         setProperty("FirmwareCandidateBytes", kSofAdlRiSize, 32);
         if (!adlBootOnly) {
@@ -250,7 +252,8 @@ bool TGLDmic::start(IOService *provider) {
     if (PE_parse_boot_argn("tgldmicdelay", &delay, sizeof(delay)) && delay >= 10 && delay <= 170) bootDelaySec = delay;
     keepRunning = bootArg("-tgldmickeep");
     if (adlBootOnly) {
-        readDsp = captureRequested = serviceMode = keepRunning = false;
+        readDsp = serviceMode = keepRunning = false;
+        captureRequested = adlCapture;
         bootRequested = true;
         bootDelaySec = 60; // observe candidate streams before the one-shot ROM test
     }
@@ -425,7 +428,7 @@ void TGLDmic::timerFired(OSObject *owner, IOTimerEventSource *sender) {
 IOReturn TGLDmic::gatedShutdown(OSObject *o, void *, void *, void *, void *) {
     auto self = OSDynamicCast(TGLDmic, o);
     if (!self) return kIOReturnBadArgument;
-    if (self->loaderQuarantined) return kIOReturnNotReady; // do not free/modify suspect DMA during teardown
+    if (self->loaderQuarantined || self->captureQuarantined) return kIOReturnNotReady; // do not free/modify suspect DMA during teardown
     if (self->streaming || self->setupDone) self->pipelineStop();
     self->startCount = 0;
     if (self->bootState == 1 && self->keepRunning) self->corePowerDown();
