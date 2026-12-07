@@ -1,6 +1,7 @@
 #include "TGLDmic.hpp"
 #include "Regs.hpp"
 #include "EnhancedChecks.hpp"
+#include "HdefIrq.hpp"
 #include "TGLDmicShared.h"
 #include <IOKit/IOLib.h>
 #include <libkern/version.h>
@@ -228,6 +229,8 @@ bool TGLDmic::start(IOService *provider) {
                                                 bootArg("-tgldmicadlboot") || bootArg("-tgldmicadlcap") || bootArg("-tgldmicadlsvc"));
         adlService = adlBootOnly && bootArg("-tgldmicadlsvc") && !bootArg("-tgldmicadlcap");
         adlCapture = adlBootOnly && (bootArg("-tgldmicadlcap") || adlService);
+        irqTraceEnabled = adlService && bootArg("-tgldmicirqdiag");
+        if (irqTraceEnabled) setProperty("HDEFIRQDiagnosticVersion", 1ULL, 32);
         setProperty("PlatformFamily", platformName());
         setProperty("PciVendorDeviceId", pciId, 32);
         setProperty("PciSubsystemVendorDeviceId", pci->configRead32(0x2C), 32);
@@ -414,12 +417,60 @@ void TGLDmic::watchdog() {
     wdPm = pm; wdGctl = gctl; wdAdspcs = cs;
 }
 
+// Reuse the service timer; never request power, clear W1C bits, or access DSP BAR4.
+void TGLDmic::sampleHdefIrq() {
+    if (!irqTraceEnabled || !pci) return;
+    uint8_t pmCap = 0;
+    const bool hasPM = pci->findPCICapability(kIOPCIPowerManagementCapability, &pmCap);
+    const uint16_t pm = hasPM ? pci->configRead16(pmCap + 4) : UINT16_MAX;
+    const uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
+    char line[512];
+    HdefIrq::Snapshot s {};
+    const bool canRead = ready && hda && bar0 && hasPM && pm != UINT16_MAX &&
+                         !(pm & 3u) && cmd != UINT16_MAX && (cmd & kIOPCICommandMemorySpace);
+    bool valid = false;
+    if (canRead) {
+        valid = HdefIrq::collect(bar0->getLength(), ppOffset,
+            [this](uint32_t off) { return r8(off); },
+            [this](uint32_t off) { return r16(off); },
+            [this](uint32_t off) { return r32(off); }, s);
+        const uint16_t endPm = pci->configRead16(pmCap + 4);
+        const uint16_t endCmd = pci->configRead16(kIOPCIConfigCommand);
+        valid = valid && endPm != UINT16_MAX && !(endPm & 3u) &&
+                endCmd != UINT16_MAX && (endCmd & kIOPCICommandMemorySpace);
+    }
+    if (valid) {
+        snprintf(line, sizeof(line),
+            "seq=%u valid=1 pmcsr=%04x cmd=%04x gctl=%08x gcap=%04x intctl=%08x intsts=%08x after=%08x wakeen=%04x statests=%04x corbctl=%02x corbsts=%02x rirbctl=%02x rirbsts=%02x rirbwp=%04x streams=%u run=%08x bcis=%08x fifoe=%08x dese=%08x ppvalid=%u ppctl=%08x ppsts=%08x streaming=%u clients=%u",
+            samples, unsigned(pm), unsigned(cmd), s.gctl, unsigned(s.gcap),
+            s.intctl, s.intsts, s.intstsAfter, unsigned(s.wakeen), unsigned(s.statests),
+            unsigned(s.corbctl), unsigned(s.corbsts), unsigned(s.rirbctl), unsigned(s.rirbsts),
+            unsigned(s.rirbwp), s.count, s.run, s.complete, s.fifo, s.descriptor,
+            unsigned(s.ppValid), s.ppctl, s.ppsts, unsigned(streaming), startCount);
+    } else {
+        snprintf(line, sizeof(line), "seq=%u valid=0 pmcsr=%04x cmd=%04x ready=%u readable=%u",
+                 samples, unsigned(pm), unsigned(cmd), unsigned(ready), unsigned(canRead));
+    }
+    if (!irqTrace) irqTrace = OSArray::withCapacity(32);
+    if (!irqTrace) return;
+    if (auto entry = OSString::withCString(line)) {
+        if (irqTrace->getCount() >= 32) irqTrace->removeObject(0);
+        irqTrace->setObject(entry);
+        entry->release();
+        if (auto copy = OSArray::withArray(irqTrace)) {
+            setProperty("HDEFIRQTrace", copy);
+            copy->release();
+        }
+    }
+}
+
 void TGLDmic::timerFired(OSObject *owner, IOTimerEventSource *sender) {
     auto self = OSDynamicCast(TGLDmic, owner);
     if (!self) return;
     if (self->serviceMode && !self->pmJoined && self->pmSearchTicks < 1000) self->joinPowerParent();
     if (self->tryInit() && self->memoryDecoded() && self->inD0())
         self->snapshot(false);
+    if (self->irqTraceEnabled) self->sampleHdefIrq();
     // Phase 2: one boot attempt ~20 s after the controller became usable (AppleHDA settled)
     if (self->bootRequested && self->ready && self->bootState == 0 && self->samples * (kPollMs / 1000) >= self->bootDelaySec) {
         self->bootDsp();
@@ -478,6 +529,7 @@ void TGLDmic::stop(IOService *provider) {
 void TGLDmic::free() {
     OSSafeReleaseNULL(capSnap);
     OSSafeReleaseNULL(logRing);
+    OSSafeReleaseNULL(irqTrace);
     OSSafeReleaseNULL(pci);
     super::free();
 }

@@ -147,6 +147,9 @@ private:
     void pipelineStop();
     bool dspAlive(bool logReason = false);
     void watchdog();
+    bool irqTraceEnabled {false};
+    OSArray *irqTrace {nullptr};
+    void sampleHdefIrq();
     uint32_t wdPm {0xFFFF}, wdGctl {0}, wdAdspcs {0}, wdTicks {0};
     bool captureTest();
 
