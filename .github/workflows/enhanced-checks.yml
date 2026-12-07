@@ -56,7 +56,7 @@ jobs:
           path: kext/build/TGLDmic.kext.zip
           if-no-files-found: error
       - name: Package final Acer release
-        if: !(github.ref_name == 'enhanced-hdef-irq-diag-rc1' || github.head_ref == 'enhanced-hdef-irq-diag-rc1')
+        if: ${{ !(github.ref_name == 'enhanced-hdef-irq-diag-rc1' || github.head_ref == 'enhanced-hdef-irq-diag-rc1') }}
         run: |
           bash -n tools/install-final.sh tools/uninstall-final.sh
           D=dist/TGLDmic-Enhanced-v1.0.0-Acer
@@ -72,7 +72,7 @@ jobs:
           (cd "$D" && shasum -a 256 TGLDmic.kext/Contents/MacOS/TGLDmic TGLDmic.kext/Contents/Info.plist TGLDmic.driver/Contents/MacOS/TGLDmic TGLDmic.driver/Contents/Info.plist inspect-rc3-source > SHA256SUMS.txt)
           (cd dist && ditto -c -k --keepParent TGLDmic-Enhanced-v1.0.0-Acer TGLDmic-Enhanced-v1.0.0-Acer.zip && shasum -a 256 TGLDmic-Enhanced-v1.0.0-Acer.zip > TGLDmic-Enhanced-v1.0.0-Acer.zip.sha256)
       - uses: actions/upload-artifact@v4
-        if: !(github.ref_name == 'enhanced-hdef-irq-diag-rc1' || github.head_ref == 'enhanced-hdef-irq-diag-rc1')
+        if: ${{ !(github.ref_name == 'enhanced-hdef-irq-diag-rc1' || github.head_ref == 'enhanced-hdef-irq-diag-rc1') }}
         with:
           name: TGLDmic-Enhanced-v1.0.0-Acer
           path: |
