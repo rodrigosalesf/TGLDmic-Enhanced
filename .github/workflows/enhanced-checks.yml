@@ -20,6 +20,8 @@ jobs:
         run: python3 -m unittest discover -s tests -v
       - name: Compile and run host checks
         run: c++ -std=c++17 -Wall -Wextra -Werror -Ikext/TGLDmic tests/host_checks.cpp -o /tmp/host_checks && /tmp/host_checks
+      - name: Test read-only HDEF IRQ snapshots
+        run: c++ -std=c++17 -Wall -Wextra -Werror -Ikext/TGLDmic tests/host_irq.cpp -o /tmp/host_irq && /tmp/host_irq
       - name: Test HAL PCM conversion
         run: c++ -std=c++17 -Wall -Wextra -Werror tests/host_audio.cpp -o /tmp/host_audio && /tmp/host_audio
       - name: Verify official ADL firmware candidate
@@ -47,7 +49,14 @@ jobs:
           /tmp/hal_source_contract
           clang -arch x86_64 -Wall -Wextra tools/inspect-rc3-source.c -framework CoreAudio -framework CoreFoundation -o /tmp/inspect-rc3-source
           bash -n tools/install-rc3-hal.sh tools/rollback-rc3-hal.sh tools/validate-rc3-siri.sh
+      - uses: actions/upload-artifact@v4
+        if: github.ref_name == 'enhanced-hdef-irq-diag-rc1' || github.head_ref == 'enhanced-hdef-irq-diag-rc1'
+        with:
+          name: TGLDmic-HDEF-IRQ-Diag-RC1
+          path: kext/build/TGLDmic.kext.zip
+          if-no-files-found: error
       - name: Package final Acer release
+        if: !(github.ref_name == 'enhanced-hdef-irq-diag-rc1' || github.head_ref == 'enhanced-hdef-irq-diag-rc1')
         run: |
           bash -n tools/install-final.sh tools/uninstall-final.sh
           D=dist/TGLDmic-Enhanced-v1.0.0-Acer
@@ -63,6 +72,7 @@ jobs:
           (cd "$D" && shasum -a 256 TGLDmic.kext/Contents/MacOS/TGLDmic TGLDmic.kext/Contents/Info.plist TGLDmic.driver/Contents/MacOS/TGLDmic TGLDmic.driver/Contents/Info.plist inspect-rc3-source > SHA256SUMS.txt)
           (cd dist && ditto -c -k --keepParent TGLDmic-Enhanced-v1.0.0-Acer TGLDmic-Enhanced-v1.0.0-Acer.zip && shasum -a 256 TGLDmic-Enhanced-v1.0.0-Acer.zip > TGLDmic-Enhanced-v1.0.0-Acer.zip.sha256)
       - uses: actions/upload-artifact@v4
+        if: !(github.ref_name == 'enhanced-hdef-irq-diag-rc1' || github.head_ref == 'enhanced-hdef-irq-diag-rc1')
         with:
           name: TGLDmic-Enhanced-v1.0.0-Acer
           path: |
