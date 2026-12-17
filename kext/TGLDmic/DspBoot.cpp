@@ -331,8 +331,16 @@ bool TGLDmic::bootDsp() {
         fail("spare output stream in use by the HDA driver", idx); return false;
     }
 
-    if (!clBuf.alloc(pci, fwBytes) || !bdlBuf.alloc(pci, 4096)) { clBuf.release(); bdlBuf.release(); fail("DMA alloc (<4GB contiguous)", 0); return false; }
+    if (!clBuf.virt || clBuf.size < fwBytes) {
+        clBuf.release();
+        if (!clBuf.alloc(pci, fwBytes)) { fail("DMA alloc (<4GB contiguous)", 0); return false; }
+    }
+    if (!bdlBuf.virt) {
+        if (!bdlBuf.alloc(pci, 4096)) { if (!adlService) clBuf.release(); fail("DMA alloc (BDL)", 0); return false; }
+    }
+    bzero(bdlBuf.virt, bdlBuf.size);
     memcpy(clBuf.virt, fwData + skip, fwBytes);
+    clBuf.sync();
     {
         IOMapper *m = IOMapper::copyMapperForDevice(pci);
         LOG("boot: DMA device mapper %s, mode %s, fw phys 0x%llx -> bus 0x%llx",
@@ -343,13 +351,15 @@ bool TGLDmic::bootDsp() {
     }
 
     if (adl && (!memoryDecoded() || !inD0() || !Enhanced::idleStream(r32(sdOffset(idx)), r32(ppOffset + HDA::PP_PPCTL), everRunning, idx))) {
-        clBuf.release(); bdlBuf.release(); fail("loader no longer idle", idx); return false;
+        if (!adlService) { clBuf.release(); bdlBuf.release(); }
+        fail("loader no longer idle", idx); return false;
     }
     // DMA needs PCI bus mastering; AppleHDA may only enable it while it plays.
     uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
     bool forcedBme = false;
     if (adl && (!(cmd & kIOPCICommandBusMaster) || (r8(VS_D0I3C) & D0I3C_I3))) {
-        clBuf.release(); bdlBuf.release(); fail("controller power changed", cmd); return false;
+        if (!adlService) { clBuf.release(); bdlBuf.release(); }
+        fail("controller power changed", cmd); return false;
     }
     if (!(cmd & kIOPCICommandBusMaster)) {
         pci->setBusMasterEnable(true); forcedBme = true;
@@ -445,7 +455,10 @@ bool TGLDmic::bootDsp() {
         fail("loader reset failed; reboot required, DMA retained", idx);
         return false;
     }
-    clBuf.release(); bdlBuf.release();
+    if (!adlService) { clBuf.release(); bdlBuf.release(); }
+    // Restore HDA driver's DEVC No-Snoop bit right after firmware download finishes so
+    // IOAudioHDA's snooped speaker DMA works concurrently while the mic is streaming.
+    setNoSnoop(false);
     if (ok) {
         snprintf(bootResult, sizeof(bootResult), "OK FW_READY");
         bootState = 1;

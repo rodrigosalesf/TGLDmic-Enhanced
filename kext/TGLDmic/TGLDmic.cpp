@@ -275,6 +275,16 @@ bool TGLDmic::start(IOService *provider) {
     LOG("BAR0 phys 0x%llx len 0x%llx", (unsigned long long)bar0->getPhysicalAddress(),
         (unsigned long long)bar0->getLength());
 
+    if (adlService) {
+        // Pre-allocate <4GB contiguous firmware DMA buffers at boot before physical RAM fragments.
+        if (clBuf.alloc(pci, 524288) && bdlBuf.alloc(pci, 4096)) {
+            LOG("boot: pre-allocated persistent ADL firmware DMA buffers (512 KB + 4 KB)");
+        } else {
+            clBuf.release(); bdlBuf.release();
+            LOG("boot: warning: could not pre-allocate ADL firmware DMA buffers at start");
+        }
+    }
+
     if (readDsp) {
         bar4 = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress4);
         if (bar4) {
@@ -444,6 +454,8 @@ IOReturn TGLDmic::gatedShutdown(OSObject *o, void *, void *, void *, void *) {
         if (self->captureQuarantined) return kIOReturnNotReady;
         self->startCount = 0;
         self->releaseCaptureBuffers();
+        self->clBuf.release();
+        self->bdlBuf.release();
         return kIOReturnSuccess;
     }
     if (self->streaming || self->setupDone) self->pipelineStop();

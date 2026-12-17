@@ -5,6 +5,7 @@
 using namespace Enhanced;
 int main() {
     assert(adlBootCandidate(0x51c88086, 0x16161025, 525056, true));
+    assert(adlBootCandidate(0x51c88086, 0x15c31043, 525056, true));
     assert(!adlBootCandidate(0x51c88086, 0x16161025, 525056, false));
     assert(!adlBootCandidate(0x51c88086, 0x16271025, 525056, true));
     assert(!adlBootCandidate(0x51c88086, 0x16161025, 0, true));

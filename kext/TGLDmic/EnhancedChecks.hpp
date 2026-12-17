@@ -3,9 +3,11 @@
 
 // Pure bounds checks, usable by the kext and host tests.
 namespace Enhanced {
-// OEM candidate, not a blanket allowlist for every Alder Lake notebook.
+// OEM candidate: Acer Aspire 5 A515-57 (1025:1616) + ASUS ExpertBook B1402CBA (1043:15C3)
 constexpr bool adlBootCandidate(uint32_t pci, uint32_t subsystem, uint32_t fwBytes, bool optedIn) {
-    return optedIn && pci == 0x51c88086u && subsystem == 0x16161025u && fwBytes == 525056u;
+    return optedIn && pci == 0x51c88086u &&
+           (subsystem == 0x16161025u || subsystem == 0x15c31043u) &&
+           fwBytes == 525056u;
 }
 constexpr bool idleStream(uint32_t ctl, uint32_t ppctl, uint32_t observed, uint32_t index) {
     return index < 30 && ctl != UINT32_MAX && ppctl != UINT32_MAX &&
